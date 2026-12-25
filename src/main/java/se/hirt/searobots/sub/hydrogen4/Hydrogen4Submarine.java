@@ -37,7 +37,7 @@ public final class Hydrogen4Submarine implements SubmarineController {
 
 	private static final double TORPEDO_FUSE_RADIUS = 5.0;
 	private static final long BASE_LAUNCH_COOLDOWN_TICKS = 550L; // 11s
-	private static final long SALVO_FOLLOWUP_COOLDOWN_TICKS = 140L; // 2.8s tight 2-torp salvo
+	private static final long SALVO_FOLLOWUP_COOLDOWN_TICKS = 200L; // 4.0s (~92m separation, outside 50m blast radius)
 	private static final long TUBE_CLEAR_HOLD_TICKS = 165L; // ~3.3s while torpedo exits tube
 	private static final long BREAKAWAY_TICKS = 900L; // 18s post-shot breakaway
 	private static final double MAX_ENGAGE_RANGE_M = 2950.0;
@@ -79,6 +79,10 @@ public final class Hydrogen4Submarine implements SubmarineController {
 	private int evadeTurnSign = 1;
 	private long evadeEnterTick = -100_000L;
 	private long evadeLastJukeFlipTick = -100_000L;
+	private long evadePhaseBLockUntilTick = -100_000L;
+	private boolean evadeClearingBaffles;
+	private long evadeBaffleStartTick = -100_000L;
+	private long evadeBafflePingTick = -100_000L;
 	private double evadeCruiseDepth = -280.0;
 	private boolean evadeTerminalClimb;
 
@@ -137,6 +141,10 @@ public final class Hydrogen4Submarine implements SubmarineController {
 		this.salvoShotCount = 0;
 		this.evadeEnterTick = -100_000L;
 		this.evadeLastJukeFlipTick = -100_000L;
+		this.evadePhaseBLockUntilTick = -100_000L;
+		this.evadeClearingBaffles = false;
+		this.evadeBaffleStartTick = -100_000L;
+		this.evadeBafflePingTick = -100_000L;
 	}
 
 	@Override
@@ -245,16 +253,19 @@ public final class Hydrogen4Submarine implements SubmarineController {
 		// Priority 4: Engagement logic (hysteresis on both min and max range prevents tick oscillation)
 		boolean haveTrack = tracker.hasTrack();
 		boolean haveBearingOnly = !haveTrack && Double.isFinite(tracker.lastBearing())
-				&& (tracker.consecutiveContactTicks() >= 2 || (tick - tracker.lastEnemyPingTick()) < 900L);
+				&& (tracker.consecutiveContactTicks() >= 2 || (tick - tracker.lastEnemyPingTick()) < 2600L);
 
 		if (haveTrack) {
 			double dist = Hydrogen4Math.dist2D(pos.x(), pos.y(), tracker.estX(), tracker.estY());
 			if (state == TacticalState.ATTACK_LAUNCH && salvoShotCount == 1
-					&& input.self().torpedoesRemaining() > 0 && dist <= 3600.0) {
+					&& input.self().torpedoesRemaining() > 0 && dist <= 3100.0) {
 				return; // Commit follow-up salvo shot before leaving ATTACK_LAUNCH
 			}
+			// Do not flood additional torpedoes at mid/long range while our previous 2-torp salvo is still mid-flight
+			boolean salvoHoldWait = salvoShotCount == 0
+					&& tracker.hasUnresolvedMidflightSalvo(tick, dist, tracker.estSpeed());
 			double effectiveMaxRange = effectiveMaxEngageRange(pos);
-			double maxExitMargin = (state == TacticalState.ATTACK_LAUNCH) ? 340.0 : -40.0;
+			double maxExitMargin = (state == TacticalState.ATTACK_LAUNCH) ? 260.0 : -40.0;
 			double minEnterRange = (state == TacticalState.ATTACK_LAUNCH) ? 310.0 : MIN_ENGAGE_RANGE_M;
 			double qualityThreshold = (state == TacticalState.TMA_TRACK) ? 0.48 : 0.34;
 			double uncertaintyLimit = (state == TacticalState.TMA_TRACK) ? 460.0 : 650.0;
@@ -262,10 +273,11 @@ public final class Hydrogen4Submarine implements SubmarineController {
 					? 45.0 : 20.0;
 			boolean rangeSolid = tracker.secondsSinceActiveFix() < activeHoldSec
 					|| (tracker.solutionQuality() >= qualityThreshold && tracker.uncertaintyRadius() < uncertaintyLimit);
-			boolean canShoot = input.self().torpedoesRemaining() > 0 && dist >= minEnterRange
+			boolean canShoot = !salvoHoldWait && input.self().torpedoesRemaining() > 0 && dist >= minEnterRange
 					&& dist <= effectiveMaxRange + maxExitMargin;
 
-			boolean closeCrossTrackReady = dist <= 2350.0 + maxExitMargin
+			boolean closeCrossTrackReady = dist <= 2200.0 + maxExitMargin
+					&& tracker.solutionQuality() >= 0.42 && tracker.uncertaintyRadius() < 620.0
 					&& tracker.recentBearingSpanDegrees() >= 7.0 && tracker.secondsSinceContact() < 5.0;
 			if (canShoot && (rangeSolid || closeCrossTrackReady)) {
 				if (state == TacticalState.TMA_TRACK && (tick - stateChangeTick) < 150L) {
@@ -300,7 +312,7 @@ public final class Hydrogen4Submarine implements SubmarineController {
 	}
 
 	private double effectiveMaxEngageRange(Vec3 pos) {
-		double finishBonus = tracker.estimatedEnemyHp() < 600 ? 350.0 : 0.0;
+		double finishBonus = tracker.estimatedEnemyHp() < 600 ? 300.0 : 0.0;
 		boolean freshActive = tracker.secondsSinceActiveFix() < 15.0 || tracker.solutionQuality() >= 0.55;
 		double activeBonus = freshActive ? 450.0 : 0.0;
 		double spd = tracker.estSpeed();
@@ -308,28 +320,38 @@ public final class Hydrogen4Submarine implements SubmarineController {
 		if (spd >= 8.5 && Double.isFinite(hdg)) {
 			double fromTargetToUs = Hydrogen4Math.bearing(tracker.estX(), tracker.estY(), pos.x(), pos.y());
 			double closingCos = Math.cos(Hydrogen4Math.angleDiff(hdg, fromTargetToUs));
+			if (closingCos < -0.35 && spd >= 13.0) {
+				return 1850.0 + activeBonus * 0.45 + finishBonus * 0.5; // fast 14-15 m/s sprinting target
+			}
 			if (closingCos < -0.25) {
-				return 2150.0 + activeBonus * 0.55 + finishBonus; // target fleeing fast
+				return 2100.0 + activeBonus * 0.50 + finishBonus; // target fleeing fast
 			}
 			if (closingCos > 0.20) {
-				return 3200.0 + activeBonus * 0.65 + finishBonus; // target approaching us: extend shot cleanly within 2-torp salvo envelope
+				return 3100.0 + activeBonus * 0.55 + finishBonus; // target approaching us cleanly
 			}
 		}
-		if (spd >= 0.0 && spd < 7.0) {
+		if (spd >= 0.0 && spd < 7.2) {
 			return MAX_ENGAGE_RANGE_M + activeBonus + finishBonus;
 		}
-		return 2750.0 + activeBonus + finishBonus;
+		return 2650.0 + activeBonus * 0.65 + finishBonus;
 	}
 
 	private void enterEvade(Vec3 pos, long tick) {
 		state = TacticalState.EVADE;
 		evadeEnterTick = tick;
 		evadeLastJukeFlipTick = tick;
+		evadePhaseBLockUntilTick = -100_000L;
+		evadeClearingBaffles = false;
+		evadeBaffleStartTick = -100_000L;
+		evadeBafflePingTick = -100_000L;
 		pendingSnapPingLaunch = false;
 		salvoShotCount = 0;
 		nav.invalidateRoute();
 		evadeTerminalClimb = pos.z() < -215.0;
-		evadeCruiseDepth = Hydrogen4Math.clamp(chooseMaskedDepth(pos, -140.0, true), -240.0, -105.0);
+		double localFloor = terrain.elevationAt(pos.x(), pos.y());
+		double deepMask = Math.max(localFloor + 85.0, -275.0);
+		double layerPref = chooseMaskedDepth(pos, -110.0, true);
+		evadeCruiseDepth = Hydrogen4Math.clamp(Math.min(layerPref, deepMask), -295.0, -140.0);
 		evadeTurnSign = tracker.threatBearingRate() >= 0.0 ? -1 : 1;
 	}
 
@@ -349,8 +371,8 @@ public final class Hydrogen4Submarine implements SubmarineController {
 			patrolGoalTick = tick;
 		}
 
-		// Alternate 15s (750 ticks) deep coast down to ~2.6 m/s for peak hydrophone SNR and 9s quiet push (<= 5.8 m/s)
-		boolean drifting = (tick % 1200L) < 750L;
+		// Alternate 9s (450 ticks) deep coast for peak hydrophone SNR and 19s fast deep quiet push
+		boolean drifting = (tick % 1400L) < 450L;
 
 		double targetDepth = chooseMaskedDepth(pos, -150.0, true);
 		if (drifting) {
@@ -362,24 +384,27 @@ public final class Hydrogen4Submarine implements SubmarineController {
 			nav.steerSafeHeading(input, output, listenBearing, targetDepth, 0.0, true, false, 0.25);
 		} else {
 			double quietSpeed = AcousticModel.quietMaxSpeed(pos.z(), config.maxSubSpeed());
-			nav.navigateToGoal(input, output, patrolGoalX, patrolGoalY, targetDepth, Math.min(quietSpeed, 5.8),
+			nav.navigateToGoal(input, output, patrolGoalX, patrolGoalY, targetDepth, Math.min(quietSpeed, 10.2),
 					false, false, 0.35, Purpose.PATROL);
 		}
 
-		// Occasional tactical snapshot ping during quiet listening coast if totally silent (> 30s) or stuck > 44s
-		boolean silentSearchDue = tracker.secondsSinceContact() > 30.0
-				|| (!tracker.hasTrack() && tracker.secondsSinceContact() > 14.0 && (tick - stateChangeTick) > 2200L);
-		if (tick > 1500L && tick - lastTacticalPingTick > 2000L && silentSearchDue
-				&& input.activeSonarCooldownTicks() == 0 && drifting) {
+		// Ping every ~44s when totally silent, or promptly whenever enemy recently pinged/heard
+		boolean urgentContact = (tick - tracker.lastEnemyPingTick()) < 500L || tracker.secondsSinceContact() < 15.0;
+		boolean sparseDue = tracker.secondsSinceContact() > 34.0 && (tick - lastTacticalPingTick) > 2200L;
+		if (tick > 1500L && input.activeSonarCooldownTicks() == 0 && (urgentContact || (drifting && sparseDue))
+				&& tick - lastTacticalPingTick > 800L) {
 			output.activeSonarPing();
 			lastTacticalPingTick = tick;
 		}
 	}
 
 	private void pickPatrolGoal(Vec3 pos) {
-		double r = Math.max(1200.0, battleArea.extent() * 0.42);
+		double rIn = Math.max(1200.0, battleArea.extent() * 0.38);
+		double rOut = Math.max(1800.0, battleArea.extent() * 0.64);
 		double[][] sectors = {
-				{r * 0.7, r * 0.4}, {-r * 0.4, r * 0.7}, {-r * 0.7, -r * 0.4}, {r * 0.4, -r * 0.7}, {0.0, 0.0}
+				{rIn * 0.7, rIn * 0.4}, {-rOut * 0.7, rOut * 0.4}, {-rIn * 0.4, rIn * 0.7}, {rOut * 0.5, -rOut * 0.6},
+				{0.0, 0.0}, {-rIn * 0.7, -rIn * 0.4}, {rOut * 0.6, rOut * 0.5}, {rIn * 0.4, -rIn * 0.7},
+				{-rOut * 0.5, -rOut * 0.6}
 		};
 		double bestX = 0.0;
 		double bestY = 0.0;
@@ -413,27 +438,29 @@ public final class Hydrogen4Submarine implements SubmarineController {
 		double bearing = Double.isFinite(tracker.lastBearing()) ? tracker.lastBearing()
 				: Hydrogen4Math.bearing(pos.x(), pos.y(), tracker.estX(), tracker.estY());
 
-		// Switch cross-track leg every 22s to build geometric baseline + leg bonus
-		if (tick - tmaLegStartTick >= 1100L) {
+		// Switch cross-track leg every 18s to build geometric baseline while closing briskly
+		if (tick - tmaLegStartTick >= 900L) {
 			tmaLegSign = -tmaLegSign;
 			tmaLegStartTick = tick;
 		}
 
-		// Oblique closing cross-track angle: 65 deg keeps target well outside 130 deg stern baffles!
-		double legHeading = Hydrogen4Math.normalizeAngle(bearing + tmaLegSign * Math.toRadians(65.0));
+		// Close briskly along bearing (28 deg after enemy ping / 40 deg passively) while staying deep and quiet
+		boolean recentPing = (tick - tracker.lastEnemyPingTick()) < 2600L;
+		double legDeg = recentPing ? 28.0 : 40.0;
+		double legHeading = Hydrogen4Math.normalizeAngle(bearing + tmaLegSign * Math.toRadians(legDeg));
 		double depth = chooseMaskedDepth(pos, tracker.estZ(), true);
-		double quietSpd = Math.min(AcousticModel.quietMaxSpeed(pos.z(), config.maxSubSpeed()), 7.6);
+		double quietSpd = Math.min(AcousticModel.quietMaxSpeed(pos.z(), config.maxSubSpeed()), 10.2);
 
-		// Brief 4s listening coast at end of each leg for peak hydrophone sensitivity
-		boolean miniDrift = (tick - tmaLegStartTick) > 900L;
+		// Brief 2.5s listening coast at end of each leg for peak hydrophone sensitivity
+		boolean miniDrift = (tick - tmaLegStartTick) > 775L;
 		nav.steerSafeHeading(input, output, legHeading, depth, miniDrift ? 0.0 : quietSpd, miniDrift, false, 0.40);
 
-		// Avoid revealing long-range 11s pings unless foe already pinged or close strong signal; verify after leg
+		// Avoid revealing long-range active pings unless foe already pinged/strong signal or leg verification due
 		boolean strongCloseSignal = Double.isFinite(tracker.lastSignalExcess()) && tracker.lastSignalExcess() >= 14.0;
-		boolean enemyAlreadyNoisy = (tick - tracker.lastEnemyPingTick()) < 900L || strongCloseSignal;
-		if (input.activeSonarCooldownTicks() == 0 && tick - lastTacticalPingTick > 600L
-				&& ((enemyAlreadyNoisy && tick - tmaLegStartTick > 300L)
-						|| tick - tmaLegStartTick > 1050L || tracker.recentBearingSpanDegrees() > 9.0)) {
+		boolean enemyAlreadyNoisy = recentPing || strongCloseSignal;
+		if (input.activeSonarCooldownTicks() == 0 && tick - lastTacticalPingTick > 700L
+				&& ((enemyAlreadyNoisy && tick - tmaLegStartTick > 220L)
+						|| tick - tmaLegStartTick > 850L || tracker.recentBearingSpanDegrees() > 9.0)) {
 			output.activeSonarPing();
 			lastTacticalPingTick = tick;
 		}
@@ -447,7 +474,7 @@ public final class Hydrogen4Submarine implements SubmarineController {
 
 		// Keep safe standoff while our own torpedoes are actively hunting the target
 		boolean ownTorpInFlight = (tick - lastLaunchTick) < 3500L;
-		if (ownTorpInFlight && dist < 950.0) {
+		if (ownTorpInFlight && dist < 1050.0) {
 			double orbitBrg = Hydrogen4Math.normalizeAngle(bearingToTgt + Math.PI + tmaLegSign * Math.toRadians(35.0));
 			double safeDepth = chooseMaskedDepth(pos, tracker.estZ(), true);
 			nav.steerSafeHeading(input, output, orbitBrg, safeDepth, 5.0, false, false, 0.35);
@@ -473,33 +500,40 @@ public final class Hydrogen4Submarine implements SubmarineController {
 				goalY = candY;
 			}
 		} else {
-			// Alternate +/- 32 deg oblique legs every 22s (> 30 deg maneuver resets opponent passive ContactTracker!)
+			// Alternate +/- 20 deg oblique legs when closing long range; +/- 26 deg inside 4km to prevent enemy passive lock
 			double legSign = ((tick / 1100L) % 2L == 0L) ? 1.0 : -1.0;
-			double flankAngle = Hydrogen4Math.normalizeAngle(bearingToTgt + legSign * Math.toRadians(32.0));
+			double offDeg = dist > 4000.0 ? 18.0 : 26.0;
+			double flankAngle = Hydrogen4Math.normalizeAngle(bearingToTgt + legSign * Math.toRadians(offDeg));
 			double step = Math.max(500.0, dist - 2200.0);
 			goalX = pos.x() + Math.sin(flankAngle) * step;
 			goalY = pos.y() + Math.cos(flankAngle) * step;
 		}
 
-		double targetDepth = chooseMaskedDepth(pos, tracker.estZ(), true);
+		// Beyond 3100m, stay strictly non-cavitating against quiet opponents so we never feed their passive TMA;
+		// only exceed quietCap to catch already-damaged wrecks or fast continuously-pinging sprinters.
+		boolean hideFromEnemy = dist <= 3200.0 && tracker.estimatedEnemyHp() >= 600;
+		double targetDepth = chooseMaskedDepth(pos, tracker.estZ(), hideFromEnemy);
 		double quietCap = AcousticModel.quietMaxSpeed(pos.z(), config.maxSubSpeed());
 		boolean finishingWreck = tracker.estimatedEnemyHp() < 600;
-		// Stay well below cavitation threshold while stalking so opponents cannot build early passive TMA locks
+		boolean fastLoudTarget = (tick - tracker.lastEnemyPingTick()) < 900L && tracker.estSpeed() >= 9.5;
 		double speedToApproach = finishingWreck
-				? Math.min(config.maxSubSpeed(), 12.5)
-				: (dist > 3200.0 ? Math.min(quietCap, 7.6) : Math.min(quietCap, 6.8));
-		boolean coastSilent = dist < 2100.0 && !finishingWreck && input.self().surgeSpeed() > 4.2
+				? Math.min(config.maxSubSpeed(), 13.0)
+				: (fastLoudTarget && dist > 2600.0
+						? Math.min(config.maxSubSpeed(), 11.8)
+						: (dist > 3200.0 ? quietCap : Math.min(quietCap, 9.2)));
+		boolean coastSilent = dist < 1900.0 && !finishingWreck && input.self().surgeSpeed() > 4.2
 				&& Math.abs(Hydrogen4Math.angleDiff(heading, bearingToTgt)) < Math.toRadians(45.0)
-				&& (tick % 600L) >= 280L;
+				&& (tick % 750L) >= 560L;
 
 		nav.navigateToGoal(input, output, goalX, goalY, targetDepth, speedToApproach, coastSilent, false, 0.45,
 				Purpose.INTERCEPT);
 
-		// Refresh active fix only near firing range (or against already-active foe) so we don't alert at 3850m
-		boolean enemyNoisy = (tick - tracker.lastEnemyPingTick()) < 900L;
+		// Avoid alerting far targets with frequent pings beyond 3250m; refresh tightly inside weapons envelope
+		boolean farRefreshDue = tick - lastTacticalPingTick > 1800L
+				&& tracker.secondsSinceActiveFix() > 28.0 && tracker.uncertaintyRadius() > 450.0;
 		if (input.activeSonarCooldownTicks() == 0 && tick - lastTacticalPingTick > 800L
 				&& tracker.secondsSinceActiveFix() > 16.0
-				&& (dist <= 3150.0 || (enemyNoisy && tracker.uncertaintyRadius() > 360.0))) {
+				&& (dist <= 3250.0 || farRefreshDue)) {
 			output.activeSonarPing();
 			lastTacticalPingTick = tick;
 		}
@@ -523,7 +557,7 @@ public final class Hydrogen4Submarine implements SubmarineController {
 		List<Vec3> detours = nav.planTorpedoDetour(pos.x(), pos.y(), tx, ty, tz);
 		double aimX;
 		double aimY;
-		double tGo = Hydrogen4Math.solveInterceptTime(tx - pos.x(), ty - pos.y(), tvx, tvy, 21.5);
+		double tGo = Hydrogen4Math.solveInterceptTime(tx - pos.x(), ty - pos.y(), tvx, tvy, 22.8);
 		double leadX = tx + tvx * tGo;
 		double leadY = ty + tvy * tGo;
 		if (!detours.isEmpty()) {
@@ -654,13 +688,13 @@ public final class Hydrogen4Submarine implements SubmarineController {
 		if (torpsAfterFirstShot <= 0) {
 			return false;
 		}
-		if (dist <= 3550.0 && torpsAfterFirstShot >= 5) {
+		if (dist <= 2900.0 && torpsAfterFirstShot >= 5) {
 			return true;
 		}
-		if (dist <= 2850.0 && torpsAfterFirstShot >= 4) {
+		if (dist <= 2650.0 && torpsAfterFirstShot >= 4) {
 			return true;
 		}
-		return dist <= 2550.0 && (torpsAfterFirstShot >= 3 || tracker.estimatedEnemyHp() < 600);
+		return dist <= 2350.0 && (torpsAfterFirstShot >= 3 || tracker.estimatedEnemyHp() < 600);
 	}
 
 	private void runBreakaway(SubmarineInput input, SubmarineOutput output, Vec3 pos, long tick) {
@@ -682,14 +716,42 @@ public final class Hydrogen4Submarine implements SubmarineController {
 						: Hydrogen4Math.normalizeAngle(heading + Math.PI));
 
 		double threatDist = tracker.estimatedThreatDistance(tick);
-		boolean confirmedClose = tracker.hasConfirmedCloseThreat(tick);
+		double injuredThreshold = input.self().hp() < 550 ? 215.0 : 155.0;
+		boolean rawClose = tracker.hasConfirmedCloseThreat(tick, injuredThreshold);
+		if (rawClose) {
+			evadePhaseBLockUntilTick = Math.max(evadePhaseBLockUntilTick, tick + 340L);
+			evadeClearingBaffles = false;
+		}
+		boolean confirmedClose = rawClose || tick <= evadePhaseBLockUntilTick;
 
-		// Defensive active ping every ~5.1s when inside 1050m or checking silent threat clear
+		// Manage infrequent baffle clearing so Phase A maintains ~96% downwind speed while still refreshing range
+		long activeAge = tick - tracker.lastThreatActiveTick();
+		if (!confirmedClose) {
+			if (evadeClearingBaffles) {
+				boolean gotFreshFix = activeAge <= 30L && (tick - evadeBaffleStartTick) > 50L;
+				boolean pingCompleted = evadeBafflePingTick >= evadeBaffleStartTick && tick >= evadeBafflePingTick + 2L;
+				if (gotFreshFix || pingCompleted || activeAge >= 850L || (tick - evadeBaffleStartTick) >= 200L) {
+					evadeClearingBaffles = false;
+				}
+			} else if ((threatDist < 950.0 && activeAge >= 500L)
+					|| (activeAge >= 750L && tick - evadeEnterTick >= 1000L)) {
+				evadeClearingBaffles = true;
+				evadeBaffleStartTick = tick;
+			}
+		}
+
+		// Defensive active ping every ~5.1s when close, stale, or right after clearing stern baffles
+		boolean clearedBafflesNow = evadeClearingBaffles
+				&& Math.abs(Hydrogen4Math.angleDiff(heading, threatBrg)) <= Math.toRadians(121.0);
 		if (input.activeSonarCooldownTicks() == 0 && tracker.hasTorpedoThreat()
-				&& (tick - tracker.lastThreatActiveTick() > (confirmedClose || threatDist < 1050.0 ? 250L : 350L)
+				&& (clearedBafflesNow
+						|| tick - tracker.lastThreatActiveTick() > (confirmedClose || threatDist < 1300.0 ? 250L : 350L)
 						|| tick - tracker.lastThreatTick() > 950L)) {
 			output.activeSonarPing();
 			tracker.noteDefensivePingIssued(tick);
+			if (clearedBafflesNow) {
+				evadeBafflePingTick = tick;
+			}
 		}
 
 		// 1. Check nearby terrain cover ONLY if threat is distant and shelter lies almost straight along our escape
@@ -706,25 +768,27 @@ public final class Hydrogen4Submarine implements SubmarineController {
 			}
 		}
 
-		// 1b. Quick snap counter-shot at start of EVADE ONLY if nearly pointing right at enemy and threat is still far
+		// 1b. Quick snap counter-shot ONLY if already closely aligned or threat distance is actively confirmed > 1350m
+		// (NEVER turn toward an unranged default-1500m threat!)
 		boolean counterPassiveOk = tracker.solutionQuality() >= 0.68 && tracker.uncertaintyRadius() < 260.0
 				&& tracker.recentBearingSpanDegrees() >= 9.0 && tracker.secondsSinceContact() < 5.0;
 		boolean counterFixOk = (Double.isFinite(tracker.estZ())
 				&& (tracker.secondsSinceActiveFix() < 18.0
 						|| (tracker.secondsSinceActiveFix() < 30.0 && tracker.solutionQuality() >= 0.50)))
 				|| counterPassiveOk;
-		if (!confirmedClose && threatDist > 1000.0 && (tick - evadeEnterTick) <= 280L
+		boolean confirmedFarActiveThreat = activeAge <= 250L && threatDist > 1350.0;
+		if (!confirmedClose && (tick - evadeEnterTick) <= 280L
 				&& tracker.hasTrack() && input.self().torpedoesRemaining() >= 4
 				&& (tick - lastLaunchTick) >= BASE_LAUNCH_COOLDOWN_TICKS && counterFixOk) {
 			double dEnemy = Hydrogen4Math.dist2D(pos.x(), pos.y(), tracker.estX(), tracker.estY());
 			double enemyBrg = Hydrogen4Math.bearing(pos.x(), pos.y(), tracker.estX(), tracker.estY());
 			double enemyAlignErr = Math.abs(Hydrogen4Math.angleDiff(heading, enemyBrg));
-			if (dEnemy >= 420.0 && dEnemy <= 3450.0 && enemyAlignErr <= Math.toRadians(36.0)) {
+			if (dEnemy >= 420.0 && dEnemy <= 3350.0) {
 				double tvx = Double.isFinite(tracker.estHeading()) && tracker.estSpeed() > 0.4
 						? Math.sin(tracker.estHeading()) * tracker.estSpeed() : 0.0;
 				double tvy = Double.isFinite(tracker.estHeading()) && tracker.estSpeed() > 0.4
 						? Math.cos(tracker.estHeading()) * tracker.estSpeed() : 0.0;
-				if (enemyAlignErr <= Math.toRadians(20.0)) {
+				if (enemyAlignErr <= Math.toRadians(22.0)) {
 					double brkDir = Hydrogen4Math.normalizeAngle(threatBrg + Math.toRadians(165.0));
 					double tgtZ = Double.isFinite(tracker.estZ()) ? tracker.estZ() : -150.0;
 					String mission = buildMissionData(tracker.estX(), tracker.estY(), tgtZ, tvx, tvy, pos,
@@ -733,7 +797,7 @@ public final class Hydrogen4Submarine implements SubmarineController {
 					output.launchTorpedo(new TorpedoLaunchCommand(enemyBrg, 0.0, TORPEDO_FUSE_RADIUS, mission));
 					tracker.recordOwnLaunch(pos.x(), pos.y(), heading, tracker.estX(), tracker.estY(), tick);
 					lastLaunchTick = tick;
-				} else {
+				} else if (confirmedFarActiveThreat && enemyAlignErr <= Math.toRadians(34.0)) {
 					nav.steerSafeHeading(input, output, enemyBrg, pos.z(), 10.0, false, false,
 							NavigationEngine.MAX_NO_STALL_DEFLECTION);
 					return;
@@ -742,19 +806,16 @@ public final class Hydrogen4Submarine implements SubmarineController {
 		}
 
 		// 2. Open-water adaptive evasion:
-		//    Phase A (> 185m): Maximize pure 15.0 m/s downwind velocity directly away (165 deg) to bleed 240s fuel.
-		//    Phase B (confirmed <= 185m): Committed single-pass 92 deg lateral + crisp vertical terminal matador break!
+		//    Phase A (> 390m): Maximize pure 15.0 m/s downwind velocity directly away (162 deg) to bleed 240s fuel.
+		//    Phase B (confirmed <= 390m): Committed 92 deg lateral + crisp vertical terminal matador break!
 		double evadeHeading;
 		double evadeDepth;
 		double evadeSpeed;
 		boolean urgentDepth;
 
 		if (!confirmedClose) {
-			// Maximize pure 165 deg downwind escape speed; dip briefly to 124 deg ONLY during 2 short 3s verify-ping windows
-			long quietTicks = tick - tracker.lastThreatTick();
-			boolean clearBaffles = threatDist > 450.0
-					&& ((quietTicks >= 1650L && quietTicks <= 1800L) || (quietTicks >= 1950L && quietTicks <= 2100L));
-			double escapeDeg = clearBaffles ? 124.0 : 165.0;
+			// Run fast downwind (162 deg) to bleed enemy torpedo fuel, briefly opening to 121 deg when due to clear baffles.
+			double escapeDeg = evadeClearingBaffles ? 121.0 : 162.0;
 			double optA = Hydrogen4Math.normalizeAngle(threatBrg + Math.toRadians(escapeDeg));
 			double optB = Hydrogen4Math.normalizeAngle(threatBrg - Math.toRadians(escapeDeg));
 			double scoreA = scoreEscapeDirection(pos, heading, optA) + (evadeTurnSign >= 0 ? 45.0 : -45.0);
@@ -762,9 +823,11 @@ public final class Hydrogen4Submarine implements SubmarineController {
 			double best = scoreA >= scoreB ? optA : optB;
 			double bestScore = Math.max(scoreA, scoreB);
 			double bestFloor = worstLaunchCorridorFloor(pos, best, 760.0);
-			if (bestScore < -100.0 || bestFloor > -32.0) {
-				double[] altDegs = {135.0, -135.0, 105.0, -105.0};
-				double[] altPenalties = {50.0, 50.0, 190.0, 190.0};
+			double bestBoundary = battleArea.distanceToBoundary(pos.x() + Math.sin(best) * 750.0,
+					pos.y() + Math.cos(best) * 750.0);
+			if (bestScore < -120.0 || bestFloor > -32.0 || bestBoundary < 450.0) {
+				double[] altDegs = {132.0, -132.0, 108.0, -108.0};
+				double[] altPenalties = {40.0, 40.0, 140.0, 140.0};
 				for (int i = 0; i < altDegs.length; i++) {
 					double cand = Hydrogen4Math.normalizeAngle(threatBrg + Math.toRadians(altDegs[i]));
 					double s = scoreEscapeDirection(pos, heading, cand) - altPenalties[i];
@@ -776,8 +839,12 @@ public final class Hydrogen4Submarine implements SubmarineController {
 			}
 			evadeHeading = best;
 			double localFloor = terrain.elevationAt(pos.x(), pos.y());
-			double safeCruise = Math.max(evadeCruiseDepth, localFloor + 75.0);
-			evadeDepth = nav.clampSubDepth(Hydrogen4Math.clamp(safeCruise, -225.0, -105.0), false);
+			double prefDepth = evadeCruiseDepth;
+			if (Double.isFinite(tracker.threatDepth()) && Math.abs(prefDepth - tracker.threatDepth()) < 55.0) {
+				prefDepth = tracker.threatDepth() > -145.0 ? -265.0 : -95.0;
+			}
+			double safeCruise = Math.max(prefDepth, localFloor + 80.0);
+			evadeDepth = nav.clampSubDepth(Hydrogen4Math.clamp(safeCruise, -295.0, -110.0), false);
 			double turnRemaining = Math.abs(Hydrogen4Math.angleDiff(heading, evadeHeading));
 			boolean slowQuickTurn = (tick - evadeEnterTick) < 350L && input.self().surgeSpeed() < 8.5
 					&& turnRemaining > Math.toRadians(100.0) && threatDist > 950.0;
@@ -785,7 +852,13 @@ public final class Hydrogen4Submarine implements SubmarineController {
 			urgentDepth = false;
 		} else {
 			if (tick - evadeLastJukeFlipTick >= 500L) {
-				evadeTurnSign = -evadeTurnSign;
+				double candPos = Hydrogen4Math.normalizeAngle(threatBrg + Math.toRadians(92.0));
+				double candNeg = Hydrogen4Math.normalizeAngle(threatBrg - Math.toRadians(92.0));
+				double nextScore = scoreEscapeDirection(pos, heading, evadeTurnSign > 0 ? candNeg : candPos);
+				double curScore = scoreEscapeDirection(pos, heading, evadeTurnSign > 0 ? candPos : candNeg);
+				if (nextScore >= curScore - 160.0) {
+					evadeTurnSign = -evadeTurnSign;
+				}
 				evadeTerminalClimb = Double.isFinite(tracker.threatDepth())
 						? tracker.threatDepth() < pos.z()
 						: pos.z() < -150.0;
@@ -807,11 +880,14 @@ public final class Hydrogen4Submarine implements SubmarineController {
 		}
 
 		nav.steerSafeHeading(input, output, evadeHeading, evadeDepth, evadeSpeed, false, urgentDepth,
-				NavigationEngine.MAX_NO_STALL_DEFLECTION);
+				NavigationEngine.MAX_NO_STALL_DEFLECTION, threatBrg);
 
-		// Opportunistic counter-fire (up to a 2-torp salvo) when aligned, active-locked, and clear of islands
+		// Opportunistic counter-fire (up to a 2-torp salvo) when aligned, active-locked, and not holding excess shots
 		if (tracker.hasTrack() && input.self().torpedoesRemaining() >= 4 && !confirmedClose
-				&& tracker.secondsSinceActiveFix() < 12.0 && Double.isFinite(tracker.estZ())) {
+				&& Double.isFinite(tracker.estZ())
+				&& !tracker.hasUnresolvedMidflightSalvo(tick,
+						Hydrogen4Math.dist2D(pos.x(), pos.y(), tracker.estX(), tracker.estY()), tracker.estSpeed())
+				&& tracker.secondsSinceActiveFix() < 12.0) {
 			double dEnemy = Hydrogen4Math.dist2D(pos.x(), pos.y(), tracker.estX(), tracker.estY());
 			long evadeCooldown = salvoShotCount == 1
 					&& isSalvoFollowUpEligible(dEnemy, input.self().torpedoesRemaining())
@@ -819,7 +895,7 @@ public final class Hydrogen4Submarine implements SubmarineController {
 							: BASE_LAUNCH_COOLDOWN_TICKS;
 			double enemyBrg = Hydrogen4Math.bearing(pos.x(), pos.y(), tracker.estX(), tracker.estY());
 			double maxCounterAlign = salvoShotCount == 1 ? 28.0 : 22.0;
-			if ((tick - lastLaunchTick) >= evadeCooldown && dEnemy >= 380.0 && dEnemy <= 2850.0
+			if ((tick - lastLaunchTick) >= evadeCooldown && dEnemy >= 380.0 && dEnemy <= 3350.0
 					&& Math.abs(Hydrogen4Math.angleDiff(heading, enemyBrg)) <= Math.toRadians(maxCounterAlign)
 					&& worstLaunchCorridorFloor(pos, enemyBrg, 240.0) <= Math.min(pos.z() - 4.0, -16.0)
 					&& !AcousticModel.pathBlockedByShallow(terrain, pos.x(), pos.y(), tracker.estX(), tracker.estY(),
@@ -854,12 +930,12 @@ public final class Hydrogen4Submarine implements SubmarineController {
 	private double scoreEscapeDirection(Vec3 pos, double currentHeading, double candidate) {
 		double sinC = Math.sin(candidate);
 		double cosC = Math.cos(candidate);
-		double boundaryNear = battleArea.distanceToBoundary(pos.x() + sinC * 950.0, pos.y() + cosC * 950.0);
+		double boundaryNear = battleArea.distanceToBoundary(pos.x() + sinC * 750.0, pos.y() + cosC * 750.0);
 		double worstFloor = worstLaunchCorridorFloor(pos, candidate, 760.0);
 		double align = Math.cos(Hydrogen4Math.angleDiff(candidate, currentHeading));
-		double penaltyBoundary = boundaryNear < 350.0 ? (350.0 - boundaryNear) * 3.0 : 0.0;
+		double penaltyBoundary = boundaryNear < 480.0 ? (480.0 - boundaryNear) * 2.4 : 0.0;
 		double penaltyShallow = worstFloor > -32.0 ? (worstFloor + 32.0) * 85.0 : 0.0;
-		return boundaryNear * 0.35 - penaltyBoundary - penaltyShallow + align * 180.0;
+		return boundaryNear * 0.25 - penaltyBoundary - penaltyShallow + align * 50.0;
 	}
 
 	private double chooseMaskedDepth(Vec3 pos, double enemyZ, boolean hide) {
@@ -894,7 +970,7 @@ public final class Hydrogen4Submarine implements SubmarineController {
 	private String buildStatusText(long tick) {
 		return switch (state) {
 		case OBJECTIVES -> "OBJ";
-		case PATROL_SEARCH -> (tick % 1200L < 750L) ? "DRIFT" : "PATROL";
+		case PATROL_SEARCH -> (tick % 1400L < 450L) ? "DRIFT" : "PATROL";
 		case TMA_TRACK -> "TMA";
 		case STALK_APPROACH -> "STALK";
 		case ATTACK_LAUNCH -> "ATTACK";

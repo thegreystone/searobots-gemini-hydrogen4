@@ -52,6 +52,10 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 	private double launchY;
 	private double initialTargetX;
 	private double initialTargetY;
+	private double launchBearing;
+	private double launchDirX;
+	private double launchDirY;
+	private double initialDist = 1600.0;
 	private double ownX;
 	private double ownY;
 	private double ownHeading;
@@ -74,6 +78,9 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 	private double searchAnchorX;
 	private double searchAnchorY;
 	private boolean searchMode;
+	private double searchStartTime = -1000.0;
+	private double expectedInterceptSec = 140.0;
+	private boolean inertMode;
 	private int searchDirection = 1;
 	private final List<BearingSample> passiveBearings = new ArrayList<>();
 	private double smoothedLosRate;
@@ -81,6 +88,7 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 	private double minApproachDist = Double.POSITIVE_INFINITY;
 	private double prevCenterDist = Double.POSITIVE_INFINITY;
 	private boolean reattackCoasting;
+	private int activeLockCount;
 
 	@Override
 	public void onLaunch(TorpedoLaunchContext context) {
@@ -108,6 +116,11 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 		this.searchAnchorY = this.targetY;
 		this.initialTargetX = this.targetX;
 		this.initialTargetY = this.targetY;
+		this.initialDist = Math.max(100.0, Hydrogen4Math.dist2D(this.launchX, this.launchY, this.targetX, this.targetY));
+		this.launchBearing = Hydrogen4Math.bearing(this.launchX, this.launchY, this.targetX, this.targetY);
+		this.launchDirX = Math.sin(this.launchBearing);
+		this.launchDirY = Math.cos(this.launchBearing);
+		this.expectedInterceptSec = this.initialDist / 21.0 + 18.0;
 		this.lastAnyFixTime = 0.0;
 	}
 
@@ -170,7 +183,13 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 		double curX = groundVel.x() - waterVel.x();
 		double curY = groundVel.y() - waterVel.y();
 
-		// 1. Advance dead-reckoned target and own-ship models
+		// 1. Advance dead-reckoned target and own-ship models (damp stale velocity past 12s so juking targets don't cause 1.5km ghost drift)
+		double activeStaleSec = Math.max(0.0, elapsedSeconds - Math.max(0.0, lastActiveFixTime));
+		if (activeStaleSec > 12.0) {
+			double decay = Math.exp(-dt * 0.055);
+			targetVx *= decay;
+			targetVy *= decay;
+		}
 		targetX += targetVx * dt;
 		targetY += targetVy * dt;
 		advanceOwnShipModel(dt);
@@ -181,11 +200,54 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 		// 3. Process passive sonar contacts (50 Hz bearing rate + lateral lock)
 		boolean gotPassiveHit = processPassiveContacts(input, pos, gotActiveHit);
 
-		if (gotActiveHit || gotPassiveHit) {
+		if (gotActiveHit) {
 			lastAnyFixTime = elapsedSeconds;
 			searchMode = false;
+			searchStartTime = -1000.0;
 			searchAnchorX = targetX;
 			searchAnchorY = targetY;
+		} else if (gotPassiveHit && !searchMode) {
+			lastAnyFixTime = elapsedSeconds;
+		}
+
+		// Go safely inert ONLY if search drags on > 55s fruitless, if blind torpedo turns retrograde back onto own launch corridor,
+		// or if chase runs near max endurance with no active lock (guarantees zero own-ship fratricide without cutting off fast chases).
+		if (!inertMode) {
+			boolean blindPastTarget = lastActiveFixTime < 0.0
+					&& elapsedSeconds > Math.max(150.0, initialDist / 14.0 + 85.0)
+					&& searchMode && searchStartTime >= 0.0 && (elapsedSeconds - searchStartTime) > 30.0;
+			boolean fruitlessSearch = searchMode && searchStartTime >= 0.0
+					&& (elapsedSeconds - searchStartTime) > 55.0
+					&& (elapsedSeconds - lastActiveFixTime) > 55.0;
+			boolean lostTrackLong = lastActiveFixTime >= 0.0
+					&& (elapsedSeconds - lastActiveFixTime) > 38.0
+					&& (elapsedSeconds - lastAnyFixTime) > 24.0;
+			double cosFromLaunch = Math.cos(Hydrogen4Math.angleDiff(pose.heading(), launchBearing));
+			double alongAxis = (pos.x() - launchX) * launchDirX + (pos.y() - launchY) * launchDirY;
+			double distToLaunchNow = Hydrogen4Math.dist2D(pos.x(), pos.y(), launchX, launchY);
+			boolean retrogradeBackToOwn = (lastActiveFixTime < 0.0 || (elapsedSeconds - lastActiveFixTime) > 5.0)
+					&& elapsedSeconds >= 18.0 && cosFromLaunch < -0.35
+					&& (alongAxis < Math.min(240.0, initialDist * 0.25) || distToLaunchNow < 420.0);
+			boolean overMaxChase = (elapsedSeconds > 245.0
+					&& (Hydrogen4Math.dist2D(pos.x(), pos.y(), targetX, targetY) > 450.0 || cosFromLaunch < -0.25))
+					|| (elapsedSeconds > 215.0 && (elapsedSeconds - lastActiveFixTime) > 40.0);
+			if (blindPastTarget || fruitlessSearch || lostTrackLong || retrogradeBackToOwn || overMaxChase) {
+				inertMode = true;
+				searchMode = true;
+				reattackCoasting = false;
+			}
+		}
+		if (inertMode) {
+			output.setThrottle(0.0);
+			output.setRudder(0.0);
+			double floorNow = terrain != null ? terrain.elevationAt(pos.x(), pos.y()) : -500.0;
+			double safeHoldZ = Math.max(Math.min(pos.z(), -110.0), floorNow + 42.0);
+			double pitchTarget = Hydrogen4Math.clamp((safeHoldZ - pos.z()) * 0.03, -0.15, 0.25);
+			double pitchRate = input.velocity().angular().y();
+			double stern = Hydrogen4Math.clamp((pitchTarget - pose.pitch() - pitchRate * 0.25) / Math.toRadians(14.0),
+					-MAX_NO_STALL_FIN, MAX_NO_STALL_FIN);
+			output.setSternPlanes(stern);
+			return;
 		}
 
 		// 4. Advance detour waypoints if present and clear
@@ -209,10 +271,11 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 
 		double distToTarget = Hydrogen4Math.dist2D(pos.x(), pos.y(), targetX, targetY);
 
-		// 6. Active sonar ping policy: silent transit until terminal acquisition (or uncertain fix)
-		double activeThreshold = needEarlyPing ? 1750.0 : 950.0;
+		// 6. Active sonar ping policy: silent transit, check periodically inside 2350m using true active fix age, rapid terminal pings inside 1200m
+		double activeThreshold = needEarlyPing ? 1850.0 : 1200.0;
+		double activeAgeNow = elapsedSeconds - Math.max(0.0, lastActiveFixTime);
 		boolean wantPing = searchMode || distToTarget <= activeThreshold
-				|| (elapsedSeconds - lastAnyFixTime > 10.0 && distToTarget <= 2400.0);
+				|| (activeAgeNow > 12.0 && distToTarget <= 2350.0);
 		if (wantPing && input.activeSonarCooldownTicks() == 0) {
 			output.activeSonarPing();
 		}
@@ -221,6 +284,7 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 		if (!searchMode && distToTarget < 240.0 && elapsedSeconds - lastActiveFixTime > 5.0
 				&& elapsedSeconds - lastAnyFixTime > 4.0) {
 			searchMode = true;
+			searchStartTime = elapsedSeconds;
 			targetVx *= 0.25;
 			targetVy *= 0.25;
 			searchDirection = (elapsedSeconds % 2.0 < 1.0) ? 1 : -1;
@@ -241,8 +305,8 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 		} else if (searchMode) {
 			double orbitBearing = Hydrogen4Math.bearing(searchAnchorX, searchAnchorY, pos.x(), pos.y())
 					+ searchDirection * Math.toRadians(65.0);
-			double maxSearchR = lastActiveFixTime < 0.0 ? 650.0 : 900.0;
-			double searchRadius = Hydrogen4Math.clamp(220.0 + (elapsedSeconds - lastAnyFixTime) * 18.0, 220.0,
+			double maxSearchR = lastActiveFixTime < 0.0 ? 780.0 : 950.0;
+			double searchRadius = Hydrogen4Math.clamp(210.0 + (elapsedSeconds - lastAnyFixTime) * 18.0, 210.0,
 					maxSearchR);
 			aimX = searchAnchorX + Math.sin(orbitBearing) * searchRadius;
 			aimY = searchAnchorY + Math.cos(orbitBearing) * searchRadius;
@@ -252,8 +316,8 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 			double groundSpeed = Math.max(Math.hypot(groundVel.x(), groundVel.y()), Math.max(input.speed(), 12.0));
 			double tGo = Hydrogen4Math.solveInterceptTime(targetX - pos.x(), targetY - pos.y(), targetVx, targetVy,
 					groundSpeed);
-			// Blend lead conservatively when velocity is uncertain, full lead when active-locked
-			double leadFactor = (elapsedSeconds - lastActiveFixTime < 6.0) ? 1.0 : 0.75;
+			// Apply high lead when active-locked or launched with fresh track; slightly more conservative when uncertain
+			double leadFactor = (elapsedSeconds - lastActiveFixTime < 6.0 || !needEarlyPing) ? 0.96 : 0.72;
 			aimX = targetX + targetVx * tGo * leadFactor;
 			aimY = targetY + targetVy * tGo * leadFactor;
 			aimZ = targetZ;
@@ -268,12 +332,13 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 			aimY = Math.cos(toAim) * safeR;
 		}
 
-		// 9. Compute desired ground bearing + terminal Augmented PN correction
+		// 9. Compute desired ground bearing + conservative passive LOS lead refinement between pings
 		double groundBearing = Hydrogen4Math.bearing(pos.x(), pos.y(), aimX, aimY);
 		if (!searchMode && detourIndex >= detourWaypoints.size() && distToTarget < 450.0
 				&& elapsedSeconds - lastLosUpdateTime < 0.6 && Math.abs(smoothedLosRate) < 0.30) {
+			double losGain = (elapsedSeconds - lastActiveFixTime > 1.2) ? 0.50 : 0.20;
 			groundBearing = Hydrogen4Math.normalizeAngle(
-					groundBearing + Hydrogen4Math.clamp(smoothedLosRate * 0.55, -0.32, 0.32));
+					groundBearing + Hydrogen4Math.clamp(smoothedLosRate * losGain, -0.28, 0.28));
 		}
 
 		// Avoid shallow islands horizontally before climbing into zero-depth shore
@@ -326,7 +391,7 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 	}
 
 	private void advanceOwnShipModel(double dt) {
-		if (!hasOwnShipModel) {
+		if (!hasOwnShipModel || elapsedSeconds > 24.0) {
 			return;
 		}
 		double turnStep = Hydrogen4Math.angleDiff(ownHeading, ownBreakHeading);
@@ -341,13 +406,14 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 		if (!hasOwnShipModel) {
 			return false;
 		}
-		double ownRadius = Math.min(920.0, 200.0 + 16.0 * elapsedSeconds);
+		double modelTime = Math.min(elapsedSeconds, 45.0);
+		double ownRadius = Math.min(780.0, 220.0 + 14.0 * modelTime);
 		double distToLaunch = Hydrogen4Math.dist2D(candX, candY, launchX, launchY);
 		double distToTarget = Hydrogen4Math.dist2D(candX, candY, targetX, targetY);
 		double distToInitialTarget = Hydrogen4Math.dist2D(candX, candY, initialTargetX, initialTargetY);
 
 		// Compute distance to possible own-ship escape corridor from dead-reckoned ownX up to maxSubSpeed
-		double fastReach = Math.max(0.0, (config.maxSubSpeed() - Math.max(3.0, ownSpeed)) * Math.min(elapsedSeconds, 90.0));
+		double fastReach = Math.max(0.0, (config.maxSubSpeed() - Math.max(3.0, ownSpeed)) * Math.min(elapsedSeconds, 28.0));
 		double fastX = ownX + Math.sin(ownBreakHeading) * fastReach;
 		double fastY = ownY + Math.cos(ownBreakHeading) * fastReach;
 		double segDx = fastX - ownX;
@@ -360,19 +426,32 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 		double closestOwnY = ownY + t * segDy;
 		double distToOwnCorridor = Hydrogen4Math.dist2D(candX, candY, closestOwnX, closestOwnY);
 
-		if (distToOwnCorridor < ownRadius && distToTarget > 360.0) {
+		if (distToOwnCorridor < ownRadius && distToTarget > 320.0 && (elapsedSeconds < 48.0 || distToInitialTarget > 650.0)) {
 			return true;
 		}
-		if (elapsedSeconds < 24.0 && distToOwnCorridor < 580.0) {
+		if (elapsedSeconds < 26.0 && distToOwnCorridor < 580.0) {
 			return true;
 		}
-		// Never acquire inside own-ship reachable envelope if we haven't locked onto a real downrange target yet
+		// Never acquire near own launch corridor or rear hemisphere if we have never acquired downrange target yet
 		if (lastActiveFixTime < 0.0) {
-			double maxOwnReach = config.maxSubSpeed() * elapsedSeconds + 220.0;
-			if (distToOwnCorridor < 680.0 || distToLaunch < Math.min(750.0, maxOwnReach)
+			double maxOwnReach = config.maxSubSpeed() * Math.min(elapsedSeconds, 45.0) + 220.0;
+			if (distToOwnCorridor < 680.0 || distToLaunch < Math.min(780.0, maxOwnReach)
 					|| (distToLaunch < maxOwnReach && distToInitialTarget > 650.0)) {
 				return true;
 			}
+			double initDist = Hydrogen4Math.dist2D(launchX, launchY, initialTargetX, initialTargetY);
+			if (initDist > 850.0) {
+				double ux = (initialTargetX - launchX) / initDist;
+				double uy = (initialTargetY - launchY) / initDist;
+				double along = (candX - launchX) * ux + (candY - launchY) * uy;
+				if (along < Math.min(480.0, initDist * 0.35) || distToLaunch < Math.min(820.0, initDist * 0.50)) {
+					return true;
+				}
+			}
+		}
+		// Even in late search mode, avoid acquiring near launch corridor unless target started right there
+		if (searchMode && distToLaunch < 620.0 && distToInitialTarget > 850.0) {
+			return true;
 		}
 		return false;
 	}
@@ -385,11 +464,11 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 
 		double gateRadius;
 		if (lastActiveFixTime < 0.0) {
-			gateRadius = Math.min(760.0, Math.max(320.0, 220.0 + 10.0 * elapsedSeconds));
+			gateRadius = Math.min(2400.0, Math.max(420.0, 320.0 + 24.0 * elapsedSeconds));
 		} else {
-			gateRadius = searchMode ? 1050.0
-					: Math.max(350.0, 240.0 + 22.0 * Math.max(0.0, elapsedSeconds - lastActiveFixTime));
-			gateRadius = Math.min(gateRadius, 1100.0);
+			double dtSince = Math.max(0.0, elapsedSeconds - lastActiveFixTime);
+			gateRadius = searchMode ? 1150.0
+					: Hydrogen4Math.clamp(170.0 + 28.0 * dtSince, 170.0, 1050.0);
 		}
 
 		SonarContact best = null;
@@ -405,6 +484,13 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 			double fy = pos.y() + Math.cos(c.bearing()) * c.range();
 			if (isOwnShipCandidate(fx, fy, c.bearing())) {
 				continue;
+			}
+			// Guard against sudden target swap if we already hold a solid continuous track (allow noisy long-range azimuth jitter)
+			if (activeLockCount >= 3 && Double.isFinite(prevActiveFixX)) {
+				double dtJump = Math.max(0.5, elapsedSeconds - prevActiveFixTime);
+				if (dtJump < 2.5 && Hydrogen4Math.dist2D(fx, fy, prevActiveFixX, prevActiveFixY) > 220.0 + 38.0 * dtJump) {
+					continue;
+				}
 			}
 			double refX = searchMode ? searchAnchorX : targetX;
 			double refY = searchMode ? searchAnchorY : targetY;
@@ -455,6 +541,7 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 		prevActiveFixZ = targetZ;
 		prevActiveFixTime = elapsedSeconds;
 		lastActiveFixTime = elapsedSeconds;
+		activeLockCount++;
 		return true;
 	}
 
@@ -517,25 +604,31 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 			}
 		}
 
-		// Project target laterally onto fresh high-SE passive bearing between active pings
-		if (!activeHitThisTick && best.signalExcess() >= 14.0) {
+		// Only refine lateral position from passive bearing if we already hold a recent downrange active lock
+		// and are not in blind searchMode (prevents passive homing onto loud own ship during turn-backs).
+		if (!searchMode && !activeHitThisTick && lastActiveFixTime >= 0.0
+				&& (elapsedSeconds - lastActiveFixTime) < 4.5 && best.signalExcess() >= 18.0) {
 			double dist = Hydrogen4Math.dist2D(pos.x(), pos.y(), targetX, targetY);
 			if (dist > 45.0) {
 				double rayX = pos.x() + Math.sin(best.bearing()) * dist;
 				double rayY = pos.y() + Math.cos(best.bearing()) * dist;
-				double weight = best.signalExcess() >= 28.0 ? 0.35 : 0.15;
-				targetX = targetX * (1.0 - weight) + rayX * weight;
-				targetY = targetY * (1.0 - weight) + rayY * weight;
+				double initDist = Hydrogen4Math.dist2D(launchX, launchY, initialTargetX, initialTargetY);
+				if (initDist <= 900.0
+						|| Hydrogen4Math.dist2D(launchX, launchY, rayX, rayY) >= Math.min(700.0, initDist * 0.45)) {
+					double weight = best.signalExcess() >= 28.0 ? 0.30 : 0.14;
+					targetX = targetX * (1.0 - weight) + rayX * weight;
+					targetY = targetY * (1.0 - weight) + rayY * weight;
+				}
 			}
 		}
 		return true;
 	}
 
 	private boolean shouldManualDetonate(Pose pose, Vec3 groundVel, boolean gotActiveHit) {
-		if (elapsedSeconds < 4.5 || !hasTarget || searchMode) {
+		if (elapsedSeconds < 7.0 || !hasTarget || searchMode || activeLockCount < 2) {
 			return false;
 		}
-		if (elapsedSeconds - lastActiveFixTime > 1.25) {
+		if (elapsedSeconds - lastActiveFixTime > 1.1) {
 			return false;
 		}
 		Vec3 pos = pose.position();
@@ -551,14 +644,17 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 			minApproachDist = centerDist;
 		}
 
-		// Check geometric CPA crossing: relative velocity dot relative position flips positive
+		// Check genuine geometric CPA crossing: let 5.0m proximity fuse detonate first; only manually
+		// command detonation on a confirmed 5.5m - 17m near-miss that is actively receding past CPA
 		double rvx = groundVel.x() - targetVx;
 		double rvy = groundVel.y() - targetVy;
 		double rvz = groundVel.z();
 		double closingDot = rx * rvx + ry * rvy + rz * rvz;
 
-		boolean recedingAfterClosePass = (centerDist < 26.0 && closingDot > 2.5 && minApproachDist < 24.0)
-				|| (gotActiveHit && prevCenterDist < 22.0 && centerDist > prevCenterDist + 0.4);
+		boolean recedingAfterClosePass = centerDist < 24.0
+				&& closingDot > 3.5
+				&& minApproachDist < 17.5
+				&& centerDist > minApproachDist + 1.4;
 		prevCenterDist = centerDist;
 
 		if (!recedingAfterClosePass) {
@@ -571,7 +667,7 @@ public final class Hydrogen4Torpedo implements TorpedoController {
 		double bowZ = pos.z() + Math.sin(pose.pitch()) * 2.5;
 		double hullEst = Hydrogen4Math.approxHullDistance(bowX, bowY, bowZ, targetX, targetY, targetZ,
 				targetHeading);
-		return hullEst < 22.0 || minApproachDist < 19.0;
+		return hullEst < 18.0 || minApproachDist < 15.5;
 	}
 
 	private double applyIslandAvoidance(Vec3 pos, double currentHeading, double desiredBearing) {

@@ -177,9 +177,8 @@ final class AcousticModel {
 		double localFloor, double enemyZ, boolean hideFromEnemy, List<ThermalLayer> layers,
 		double minClearance, double ratedDepth) {
 		double minSafe = Math.max(localFloor + minClearance, ratedDepth + 15.0);
-		// Avoid shallow depths (-45m.. -110m) where cavitation onset limits speed to ~5.6-7.0 m/s
-		// unless seafloor forces us shallow.
-		double ceiling = minSafe < -130.0 ? -125.0 : -45.0;
+		// Stay deep (>= -135m) whenever seafloor allows so non-cavitating cruise speed stays ~8-11 m/s
+		double ceiling = minSafe < -175.0 ? -135.0 : (minSafe < -130.0 ? -115.0 : -45.0);
 		if (minSafe >= ceiling) {
 			return Hydrogen4Math.clamp(localFloor + minClearance, ratedDepth + 5.0, -28.0);
 		}
@@ -188,20 +187,20 @@ final class AcousticModel {
 
 		for (double z = ceiling; z >= minSafe; z -= 25.0) {
 			double score = 0.0;
-			// Deeper gives much higher non-cavitating transit speed (+0.02 m/s per m)
-			score += Math.min(-z, 260.0) * 0.065;
+			// Deeper gives much higher non-cavitating transit speed (+0.02 m/s per m) without surface noise
+			score += Math.min(-z, 310.0) * 0.125;
 			if (layers != null && !layers.isEmpty()) {
 				double refEnemyZ = Double.isFinite(enemyZ) ? enemyZ : -140.0;
 				double tl = thermoclineLossDb(z, refEnemyZ, layers);
-				score += hideFromEnemy ? tl * 1.8 : -tl * 1.5;
+				score += hideFromEnemy ? tl * 0.80 : -tl * 1.65;
 			}
 			// Prefer comfortable headroom above sea floor and well above rated depth
 			double floorMargin = z - localFloor;
 			if (floorMargin < 60.0) {
-				score -= (60.0 - floorMargin) * 0.15;
+				score -= (60.0 - floorMargin) * 0.18;
 			}
 			if (z < ratedDepth + 35.0) {
-				score -= (ratedDepth + 35.0 - z) * 0.4;
+				score -= (ratedDepth + 35.0 - z) * 0.45;
 			}
 			if (score > bestScore) {
 				bestScore = score;
