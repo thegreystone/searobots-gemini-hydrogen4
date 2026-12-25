@@ -166,13 +166,15 @@ final class NavigationEngine {
 		double localFloor = terrain.elevationAt(pos.x(), pos.y());
 		double halfBeam = Math.abs(currentSpeed) > 10.5 ? 36.0 : 30.0;
 		double floorClose = worstFloorCorridor(pos.x(), pos.y(), pose.heading(), 16.0, 130.0, 12.0, halfBeam);
+		double floorCliff = worstFloorCorridor(pos.x(), pos.y(), pose.heading(), 16.0, highSpeedEvade ? 190.0 : 130.0,
+				12.0, halfBeam);
 		double floorImmediate = worstFloorCorridor(pos.x(), pos.y(), pose.heading(), 16.0, 270.0, 14.0, halfBeam);
 		double floorDiveAhead = worstFloorCorridor(pos.x(), pos.y(), pose.heading(), 24.0, 440.0, 18.0, halfBeam);
 		double effectiveZ = pos.z() - bowPitchDrop;
 		boolean groundedOrVeryShallow = localFloor > -26.0 || pos.z() > -18.0;
 		boolean divingIntoRidge = (vel.linear().z() < -0.9 || pose.pitch() < -0.06)
 				&& floorDiveAhead > effectiveZ - (34.0 + sinkRate * 8.5);
-		boolean cliffClose = floorClose > -24.0;
+		boolean cliffClose = floorCliff > -28.0;
 		boolean cliffWallAhead = floorImmediate > -26.0;
 		boolean imminentRock = floorImmediate > effectiveZ - 14.0 || cliffWallAhead;
 		double targetSpeed = desiredSpeed;
@@ -186,9 +188,9 @@ final class NavigationEngine {
 				clutch = true;
 				targetSpeed = (localFloor > -26.0 && currentSpeed < 5.5) ? 4.2 : -1.8; // arrest non-evade cliff impact
 			} else if (highSpeedEvade && currentSpeed > 5.0
-					&& (localFloor > pos.z() - 10.0 || floorClose > effectiveZ + 8.0 || (cliffClose && pos.z() > -42.0))) {
+					&& (localFloor > pos.z() - 10.0 || floorClose > effectiveZ + 8.0 || (cliffClose && pos.z() > -56.0))) {
 				clutch = true;
-				targetSpeed = -1.8; // brake ONLY on genuine < 130m impending rock collision during EVADE
+				targetSpeed = -1.8; // brake ONLY on <130m impending rock collision or <190m surfaced island cliff
 			} else if (!highSpeedEvade && cliffWallAhead && currentSpeed > 5.0) {
 				targetSpeed = Math.min(targetSpeed, 5.0);
 			} else if (groundedOrVeryShallow && currentSpeed < 4.5) {
@@ -296,11 +298,12 @@ final class NavigationEngine {
 		Vec3 pos, double currentHeading, double speed, double desiredDepth, boolean highSpeedEvade,
 		double desiredHeading, double threatAvoidHeading, long tick) {
 		double scanDist = Hydrogen4Math.clamp(Math.max(520.0, Math.abs(speed) * 52.0), 520.0, 820.0);
-		// During deep high-speed EVADE steer horizontally around tall seamounts (> -135m) well ahead instead of climbing late
+		// During high-speed EVADE only steer around real islands/reefs (> -76m) so straight downwind velocity
+		// is preserved while climbing smoothly over deeper banks.
 		double refZ = highSpeedEvade ? pos.z()
 				: (Double.isFinite(desiredDepth) ? Math.min(pos.z(), desiredDepth) : pos.z());
 		double primaryCeiling = highSpeedEvade
-				? Math.min(-42.0, Math.max(pos.z() + 18.0, -135.0))
+				? Math.min(-42.0, Math.max(pos.z() - 22.0, -76.0))
 				: Math.min(-42.0, Math.max(refZ - 26.0, -118.0));
 		if (isCorridorSafe(pos.x(), pos.y(), currentHeading, desiredHeading, scanDist, primaryCeiling)) {
 			return desiredHeading;
@@ -313,8 +316,8 @@ final class NavigationEngine {
 				{primaryCeiling, scanDist + 80.0},
 				{primaryCeiling, shortScan},
 				{-58.0, scanDist},
-				{-36.0, shortScan},
-				{-24.0, 320.0}
+				{-38.0, shortScan},
+				{-30.0, 360.0}
 		};
 		for (double[] tier : tiers) {
 			double ceiling = tier[0];
@@ -338,11 +341,12 @@ final class NavigationEngine {
 					double alignCurrent = Math.cos(Hydrogen4Math.angleDiff(candidate, currentHeading));
 					double depthScore = Math.min(-worstFloor, 350.0) * (shallowFallback ? 0.045 : 0.015);
 					double shallowPenalty = (shallowFallback && worstFloor > -48.0) ? (worstFloor + 48.0) * 0.16 : 0.0;
-					double lockBonus = (tick <= avoidTurnLockUntilTick && avoidTurnLockSign == sign) ? 1.8 : 0.0;
+					double lockBonus = (!highSpeedEvade && tick <= avoidTurnLockUntilTick && avoidTurnLockSign == sign)
+							? 1.8 : 0.0;
 					double threatCos = Double.isFinite(threatAvoidHeading)
 							? Math.cos(Hydrogen4Math.angleDiff(candidate, threatAvoidHeading))
 							: 0.0;
-					double threatPenalty = threatCos > 0.25 ? (threatCos - 0.25) * 3.0 : 0.0;
+					double threatPenalty = threatCos > 0.0 ? threatCos * 4.5 : 0.0;
 					double score = alignDesired * (shallowFallback ? 1.6 : 3.0) + alignCurrent * 0.65
 							+ depthScore - shallowPenalty + lockBonus - threatPenalty;
 					if (score > bestScore) {
@@ -353,7 +357,8 @@ final class NavigationEngine {
 				}
 			}
 			if (bestScore > Double.NEGATIVE_INFINITY) {
-				if (bestSign != 0 && Math.abs(Hydrogen4Math.angleDiff(bestHeading, desiredHeading)) > Math.toRadians(28.0)) {
+				if (!highSpeedEvade && bestSign != 0
+						&& Math.abs(Hydrogen4Math.angleDiff(bestHeading, desiredHeading)) > Math.toRadians(28.0)) {
 					avoidTurnLockSign = bestSign;
 					avoidTurnLockUntilTick = tick + 350L;
 				}
