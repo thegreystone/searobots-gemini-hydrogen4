@@ -21,7 +21,7 @@
     <properties>
         <maven.compiler.release>25</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <searobots.version>0.1.4</searobots.version>
+        <searobots.version>0.1.5</searobots.version>
         <junit.version>5.11.4</junit.version>
 
         <sub.class>se.hirt.searobots.sub.hydrogen4.Hydrogen4Submarine</sub.class>
