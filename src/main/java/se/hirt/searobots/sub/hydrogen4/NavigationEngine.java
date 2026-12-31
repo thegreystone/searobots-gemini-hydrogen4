@@ -26,9 +26,9 @@ final class NavigationEngine {
 	// Maximum surface deflection before SubmarinePhysics lift stall (25 deg / 45 deg = 0.5556)
 	static final double MAX_NO_STALL_DEFLECTION = 25.0 / 45.0;
 	private static final double MIN_SURFACE_DEPTH = -24.0;
-	private static final double NORMAL_FLOOR_CLEARANCE = 34.0;
-	private static final double SOFT_BOUNDARY_MARGIN = 680.0;
-	private static final double HARD_BOUNDARY_MARGIN = 340.0;
+	private static final double NORMAL_FLOOR_CLEARANCE = 38.0;
+	private static final double SOFT_BOUNDARY_MARGIN = 760.0;
+	private static final double HARD_BOUNDARY_MARGIN = 360.0;
 	private static final double WAYPOINT_ARRIVAL_M = 220.0;
 
 	private final MatchConfig config;
@@ -119,8 +119,9 @@ final class NavigationEngine {
 
 		Vec3 currentWp = activeRoute.get(Math.min(routeIndex, activeRoute.size() - 1));
 		double desiredHeading = Hydrogen4Math.bearing(pos.x(), pos.y(), currentWp.x(), currentWp.y());
-		// Respect tactical depth unless terrain along the route forces shallower water
-		double wpDepth = Math.max(goalZ, currentWp.z());
+		// Respect tactical deep depth whenever local terrain allows rather than staying pinned to route ceiling
+		double localSafe = terrain.elevationAt(pos.x(), pos.y()) + 55.0;
+		double wpDepth = localSafe > goalZ ? Math.max(goalZ, currentWp.z()) : goalZ;
 		steerSafeHeading(input, output, desiredHeading, wpDepth, desiredSpeed, silentCoast, urgentDepth, maxRudderLimit);
 	}
 
@@ -130,65 +131,89 @@ final class NavigationEngine {
 	void steerSafeHeading(
 		SubmarineInput input, SubmarineOutput output, double desiredHeading, double desiredDepth,
 		double desiredSpeed, boolean silentCoast, boolean urgentDepth, double maxRudderLimit) {
+		steerSafeHeading(input, output, desiredHeading, desiredDepth, desiredSpeed, silentCoast, urgentDepth,
+				maxRudderLimit, Double.NaN);
+	}
+
+	void steerSafeHeading(
+		SubmarineInput input, SubmarineOutput output, double desiredHeading, double desiredDepth,
+		double desiredSpeed, boolean silentCoast, boolean urgentDepth, double maxRudderLimit,
+		double threatAvoidHeading) {
 		Pose pose = input.self().pose();
 		Vec3 pos = pose.position();
 		Velocity vel = input.self().velocity();
 		double currentSpeed = input.self().surgeSpeed();
 
 		double distBoundary = battleArea.distanceToBoundary(pos.x(), pos.y());
-		double safeHeading = applyBoundarySafety(pos, desiredHeading);
-		safeHeading = applyHorizontalObstacleAvoidance(pos, pose.heading(), currentSpeed, safeHeading, input.tick());
+		boolean highSpeedEvade = urgentDepth || desiredSpeed >= 13.0;
+		double safeHeading = applyBoundarySafety(pos, desiredHeading, highSpeedEvade, threatAvoidHeading);
+		safeHeading = applyHorizontalObstacleAvoidance(pos, pose.heading(), currentSpeed, desiredDepth, highSpeedEvade,
+				safeHeading, threatAvoidHeading, input.tick());
 		// Boundary guard runs AFTER obstacle avoidance too so terrain repulsion can never push us out of bounds
 		if (distBoundary < SOFT_BOUNDARY_MARGIN) {
-			safeHeading = applyBoundarySafety(pos, safeHeading);
+			safeHeading = applyBoundarySafety(pos, safeHeading, highSpeedEvade, threatAvoidHeading);
 		}
 
 		double sinkRate = Math.max(0.0, -vel.linear().z());
-		double clearance = Math.max(NORMAL_FLOOR_CLEARANCE, input.recommendedTerrainClearance() + 18.0)
-				+ sinkRate * 7.5 + (pose.pitch() < -0.05 ? 12.0 : 0.0);
-		double safeDepth = applyTerrainDepthSafety(pos, pose.heading(), safeHeading, currentSpeed, desiredDepth,
-				clearance, urgentDepth);
+		double bowPitchDrop = pose.pitch() < 0.0 ? Math.sin(-pose.pitch()) * 38.0 : 0.0;
+		double shallowSpeedExtra = (pos.z() > -120.0 && Math.abs(currentSpeed) > 10.0) ? 16.0 : 0.0;
+		double clearance = Math.max(NORMAL_FLOOR_CLEARANCE, input.recommendedTerrainClearance() + 22.0)
+				+ sinkRate * 8.5 + bowPitchDrop + shallowSpeedExtra;
+		double safeDepth = applyTerrainDepthSafety(pos, pose.heading(), safeHeading, currentSpeed, sinkRate,
+				bowPitchDrop, desiredDepth, clearance, urgentDepth, input.self().hp() < 550);
 
-		// Emergency terrain clearance / brake on rock collision, cliff wall, or steep dive into ridge (3-ray corridor)
+		// Emergency terrain clearance / brake on immediate rock collision, cliff wall, or steep dive into ridge
 		double localFloor = terrain.elevationAt(pos.x(), pos.y());
-		double floorClose = worstFloorCorridor(pos.x(), pos.y(), pose.heading(), 25.0, 130.0, 20.0, 24.0);
-		double floorImmediate = worstFloorCorridor(pos.x(), pos.y(), pose.heading(), 30.0, 220.0, 22.0, 24.0);
-		double floorDiveAhead = worstFloorCorridor(pos.x(), pos.y(), pose.heading(), 35.0, 380.0, 25.0, 24.0);
-		boolean groundedOrVeryShallow = localFloor > -24.0 || pos.z() > -18.0;
-		boolean divingIntoRidge = (vel.linear().z() < -1.2 || pose.pitch() < -0.08)
-				&& floorDiveAhead > pos.z() - (30.0 + sinkRate * 7.5);
+		double halfBeam = Math.abs(currentSpeed) > 10.5 ? 36.0 : 30.0;
+		double floorClose = worstFloorCorridor(pos.x(), pos.y(), pose.heading(), 16.0, 130.0, 12.0, halfBeam);
+		double floorCliff = worstFloorCorridor(pos.x(), pos.y(), pose.heading(), 16.0, highSpeedEvade ? 190.0 : 130.0,
+				12.0, halfBeam);
+		double floorImmediate = worstFloorCorridor(pos.x(), pos.y(), pose.heading(), 16.0, 270.0, 14.0, halfBeam);
+		double floorDiveAhead = worstFloorCorridor(pos.x(), pos.y(), pose.heading(), 24.0, 440.0, 18.0, halfBeam);
+		double effectiveZ = pos.z() - bowPitchDrop;
+		boolean groundedOrVeryShallow = localFloor > -26.0 || pos.z() > -18.0;
+		boolean divingIntoRidge = (vel.linear().z() < -0.9 || pose.pitch() < -0.06)
+				&& floorDiveAhead > effectiveZ - (34.0 + sinkRate * 8.5);
+		boolean cliffClose = floorCliff > -28.0;
 		boolean cliffWallAhead = floorImmediate > -26.0;
-		boolean imminentRock = floorImmediate > pos.z() - 12.0 || cliffWallAhead;
+		boolean imminentRock = floorImmediate > effectiveZ - 14.0 || cliffWallAhead;
 		double targetSpeed = desiredSpeed;
 		boolean clutch = !silentCoast;
-		boolean highSpeedEscape = desiredSpeed >= config.maxSubSpeed() - 1.0;
 		if (imminentRock || divingIntoRidge) {
 			double criticalFloor = divingIntoRidge ? Math.max(floorImmediate, floorDiveAhead) : floorImmediate;
-			safeDepth = clampSubDepth(Math.max(safeDepth, criticalFloor + 44.0 + sinkRate * 5.0), true);
+			safeDepth = clampSubDepth(Math.max(safeDepth, criticalFloor + 46.0 + sinkRate * 5.5 + bowPitchDrop), true);
 			urgentDepth = true;
-			if (currentSpeed > 4.5
-					&& (floorClose > pos.z() + 20.0 || (cliffWallAhead && pos.z() > -78.0 && currentSpeed > 7.5))) {
+			if (!highSpeedEvade && currentSpeed > 4.0
+					&& (floorClose > effectiveZ + 12.0 || (cliffWallAhead && pos.z() > -85.0 && currentSpeed > 6.5))) {
 				clutch = true;
-				targetSpeed = (localFloor > -24.0 && currentSpeed < 6.0) ? 4.5 : -1.5; // arrest impact into cliff/reef wall
-			} else if (cliffWallAhead && currentSpeed > 5.5) {
-				// Even during high-speed EVADE, slow cleanly to turn around a surfaced island wall rather than cratering HP
-				targetSpeed = Math.min(targetSpeed, 5.5);
+				targetSpeed = (localFloor > -26.0 && currentSpeed < 5.5) ? 4.2 : -1.8; // arrest non-evade cliff impact
+			} else if (highSpeedEvade && currentSpeed > 5.0
+					&& (localFloor > pos.z() - 10.0 || floorClose > effectiveZ + 8.0 || (cliffClose && pos.z() > -56.0))) {
+				clutch = true;
+				targetSpeed = -1.8; // brake ONLY on <130m impending rock collision or <190m surfaced island cliff
+			} else if (!highSpeedEvade && cliffWallAhead && currentSpeed > 5.0) {
+				targetSpeed = Math.min(targetSpeed, 5.0);
 			} else if (groundedOrVeryShallow && currentSpeed < 4.5) {
-				// Only apply gentle positive steerageway if literally stalled over shallow shelf
 				clutch = true;
-				targetSpeed = Math.min(Math.max(desiredSpeed, 5.5), 6.5);
-			} else if (!highSpeedEscape && floorImmediate > pos.z() - 12.0 && currentSpeed > 9.5) {
-				targetSpeed = Math.min(targetSpeed, 9.5);
+				targetSpeed = Math.min(Math.max(desiredSpeed, 5.2), 6.2);
+			} else if (!highSpeedEvade && floorImmediate > effectiveZ - 14.0 && currentSpeed > 8.5) {
+				targetSpeed = Math.min(targetSpeed, 8.5);
 			}
-		} else if (!urgentDepth && desiredSpeed <= 11.0 && safeDepth > pos.z() + 45.0 && currentSpeed > 9.0) {
-			// Slow slightly in non-urgent cruise while climbing steep terrain
+		} else if (!highSpeedEvade && !urgentDepth && desiredSpeed <= 11.5 && safeDepth > pos.z() + 40.0
+				&& currentSpeed > 9.0) {
 			targetSpeed = Math.min(targetSpeed, 9.0);
 		}
 
-		// Slow down when turning away from battle-area boundary so 15 m/s turning radius never sweeps outside
-		if (distBoundary < HARD_BOUNDARY_MARGIN + 80.0
-				&& Math.cos(Hydrogen4Math.angleDiff(pose.heading(), safeHeading)) < 0.25) {
-			targetSpeed = Math.min(targetSpeed, distBoundary < HARD_BOUNDARY_MARGIN - 40.0 ? 5.0 : 8.0);
+		// Strong boundary defense (tangent-slide along walls during EVADE; slow only when pointing nearly straight out of bounds)
+		double toCenter = Hydrogen4Math.bearing(pos.x(), pos.y(), 0.0, 0.0);
+		double centerCos = Math.cos(Hydrogen4Math.angleDiff(pose.heading(), toCenter));
+		if (distBoundary < HARD_BOUNDARY_MARGIN && centerCos < 0.05) {
+			if (distBoundary < 230.0 && currentSpeed > 2.5 && centerCos < -0.15) {
+				clutch = true;
+				targetSpeed = -1.5;
+			} else {
+				targetSpeed = Math.min(targetSpeed, distBoundary < 280.0 ? 5.2 : 8.5);
+			}
 		}
 
 		// Override low drift/patrol rudder caps whenever hazard avoidance or boundary defense is actively turning us
@@ -235,12 +260,31 @@ final class NavigationEngine {
 		return Hydrogen4Math.clamp(depth, deepestAllowed, MIN_SURFACE_DEPTH);
 	}
 
-	private double applyBoundarySafety(Vec3 pos, double desiredHeading) {
+	private double applyBoundarySafety(
+		Vec3 pos, double desiredHeading, boolean highSpeedEvade, double threatAvoidHeading) {
 		double distBoundary = battleArea.distanceToBoundary(pos.x(), pos.y());
 		if (distBoundary >= SOFT_BOUNDARY_MARGIN) {
 			return desiredHeading;
 		}
 		double toCenter = Hydrogen4Math.bearing(pos.x(), pos.y(), 0.0, 0.0);
+		if (highSpeedEvade && distBoundary > HARD_BOUNDARY_MARGIN * 0.65) {
+			// During torpedo evasion, slide tangentially along wall away from threat rather than reversing straight into threat
+			double tanA = Hydrogen4Math.normalizeAngle(toCenter + Math.PI / 2.0);
+			double tanB = Hydrogen4Math.normalizeAngle(toCenter - Math.PI / 2.0);
+			double scoreA = Math.cos(Hydrogen4Math.angleDiff(desiredHeading, tanA))
+					- (Double.isFinite(threatAvoidHeading) ? Math.cos(Hydrogen4Math.angleDiff(tanA, threatAvoidHeading)) * 2.0 : 0.0);
+			double scoreB = Math.cos(Hydrogen4Math.angleDiff(desiredHeading, tanB))
+					- (Double.isFinite(threatAvoidHeading) ? Math.cos(Hydrogen4Math.angleDiff(tanB, threatAvoidHeading)) * 2.0 : 0.0);
+			double slideTarget = distBoundary < HARD_BOUNDARY_MARGIN
+					? Hydrogen4Math.normalizeAngle((scoreA >= scoreB ? tanA : tanB)
+							+ Hydrogen4Math.angleDiff(scoreA >= scoreB ? tanA : tanB, toCenter) * 0.35)
+					: (scoreA >= scoreB ? tanA : tanB);
+			double t = 1.0 - Hydrogen4Math.clamp(
+					(distBoundary - HARD_BOUNDARY_MARGIN * 0.65) / (SOFT_BOUNDARY_MARGIN - HARD_BOUNDARY_MARGIN * 0.65),
+					0.0, 1.0);
+			return Hydrogen4Math.normalizeAngle(
+					desiredHeading + Hydrogen4Math.angleDiff(desiredHeading, slideTarget) * t * (0.5 + 0.5 * t));
+		}
 		if (distBoundary <= HARD_BOUNDARY_MARGIN) {
 			return toCenter;
 		}
@@ -251,21 +295,29 @@ final class NavigationEngine {
 	}
 
 	private double applyHorizontalObstacleAvoidance(
-		Vec3 pos, double currentHeading, double speed, double desiredHeading, long tick) {
-		double scanDist = Hydrogen4Math.clamp(Math.max(480.0, Math.abs(speed) * 48.0), 480.0, 760.0);
-		double primaryCeiling = Math.min(-38.0, Math.max(pos.z() - 22.0, -76.0));
+		Vec3 pos, double currentHeading, double speed, double desiredDepth, boolean highSpeedEvade,
+		double desiredHeading, double threatAvoidHeading, long tick) {
+		double scanDist = Hydrogen4Math.clamp(Math.max(520.0, Math.abs(speed) * 52.0), 520.0, 820.0);
+		// During high-speed EVADE only steer around real islands/reefs (> -76m) so straight downwind velocity
+		// is preserved while climbing smoothly over deeper banks.
+		double refZ = highSpeedEvade ? pos.z()
+				: (Double.isFinite(desiredDepth) ? Math.min(pos.z(), desiredDepth) : pos.z());
+		double primaryCeiling = highSpeedEvade
+				? Math.min(-42.0, Math.max(pos.z() - 22.0, -76.0))
+				: Math.min(-42.0, Math.max(refZ - 26.0, -118.0));
 		if (isCorridorSafe(pos.x(), pos.y(), currentHeading, desiredHeading, scanDist, primaryCeiling)) {
 			return desiredHeading;
 		}
 
 		// Search outward first for deep channels (full scanDist, then shorter local escape at primaryCeiling),
 		// before ever falling back to shallower shelves where deep water must strongly outscore alignment.
-		double shortScan = Math.min(scanDist, 420.0);
+		double shortScan = Math.min(scanDist, 430.0);
 		double[][] tiers = {
 				{primaryCeiling, scanDist + 80.0},
 				{primaryCeiling, shortScan},
-				{-40.0, scanDist},
-				{-24.0, shortScan}
+				{-58.0, scanDist},
+				{-38.0, shortScan},
+				{-30.0, 360.0}
 		};
 		for (double[] tier : tiers) {
 			double ceiling = tier[0];
@@ -289,9 +341,14 @@ final class NavigationEngine {
 					double alignCurrent = Math.cos(Hydrogen4Math.angleDiff(candidate, currentHeading));
 					double depthScore = Math.min(-worstFloor, 350.0) * (shallowFallback ? 0.045 : 0.015);
 					double shallowPenalty = (shallowFallback && worstFloor > -48.0) ? (worstFloor + 48.0) * 0.16 : 0.0;
-					double lockBonus = (tick <= avoidTurnLockUntilTick && avoidTurnLockSign == sign) ? 1.8 : 0.0;
+					double lockBonus = (!highSpeedEvade && tick <= avoidTurnLockUntilTick && avoidTurnLockSign == sign)
+							? 1.8 : 0.0;
+					double threatCos = Double.isFinite(threatAvoidHeading)
+							? Math.cos(Hydrogen4Math.angleDiff(candidate, threatAvoidHeading))
+							: 0.0;
+					double threatPenalty = threatCos > 0.0 ? threatCos * 4.5 : 0.0;
 					double score = alignDesired * (shallowFallback ? 1.6 : 3.0) + alignCurrent * 0.65
-							+ depthScore - shallowPenalty + lockBonus;
+							+ depthScore - shallowPenalty + lockBonus - threatPenalty;
 					if (score > bestScore) {
 						bestScore = score;
 						bestHeading = candidate;
@@ -300,7 +357,8 @@ final class NavigationEngine {
 				}
 			}
 			if (bestScore > Double.NEGATIVE_INFINITY) {
-				if (bestSign != 0 && Math.abs(Hydrogen4Math.angleDiff(bestHeading, desiredHeading)) > Math.toRadians(28.0)) {
+				if (!highSpeedEvade && bestSign != 0
+						&& Math.abs(Hydrogen4Math.angleDiff(bestHeading, desiredHeading)) > Math.toRadians(28.0)) {
 					avoidTurnLockSign = bestSign;
 					avoidTurnLockUntilTick = tick + 350L;
 				}
@@ -328,41 +386,46 @@ final class NavigationEngine {
 
 	private boolean isCorridorSafe(
 		double x, double y, double currentHeading, double candidate, double scanDist, double rockCeiling) {
-		double worst = worstFloorAlongRay(x, y, candidate, 40.0, scanDist, 30.0);
+		double worst = worstFloorAlongRay(x, y, candidate, 16.0, scanDist, 14.0);
 		if (worst > rockCeiling) {
 			return false;
 		}
-		// Check +/- 28m beam envelope plus turning-arc midpoint so 15 m/s turns don't clip coastlines
-		double perpX = Math.cos(candidate) * 28.0;
-		double perpY = -Math.sin(candidate) * 28.0;
-		if (worstFloorAlongRay(x + perpX, y + perpY, candidate, 40.0, scanDist * 0.85, 35.0) > rockCeiling + 4.0
-				|| worstFloorAlongRay(x - perpX, y - perpY, candidate, 40.0, scanDist * 0.85, 35.0) > rockCeiling + 4.0) {
+		// Check +/- 34m beam envelope plus turning-arc midpoint so 15 m/s turns never clip steep ledges
+		double perpX = Math.cos(candidate) * 34.0;
+		double perpY = -Math.sin(candidate) * 34.0;
+		if (worstFloorAlongRay(x + perpX, y + perpY, candidate, 16.0, scanDist * 0.85, 16.0) > rockCeiling + 4.0
+				|| worstFloorAlongRay(x - perpX, y - perpY, candidate, 16.0, scanDist * 0.85, 16.0) > rockCeiling + 4.0) {
 			return false;
 		}
 		double halfTurn = Hydrogen4Math.normalizeAngle(currentHeading + Hydrogen4Math.angleDiff(currentHeading, candidate) * 0.5);
-		return worstFloorAlongRay(x, y, halfTurn, 40.0, Math.min(scanDist * 0.55, 260.0), 35.0) <= rockCeiling + 6.0;
+		return worstFloorAlongRay(x, y, halfTurn, 16.0, Math.min(scanDist * 0.55, 280.0), 16.0) <= rockCeiling + 6.0;
 	}
 
 	private double applyTerrainDepthSafety(
-		Vec3 pos, double currentHeading, double desiredHeading, double speed, double desiredDepth,
-		double clearance, boolean allowOverPressure) {
+		Vec3 pos, double currentHeading, double desiredHeading, double speed, double sinkRate,
+		double bowPitchDrop, double desiredDepth, double clearance, boolean allowOverPressure, boolean damaged) {
 		double maxAbsSpeed = Math.max(Math.abs(speed), 3.0);
-		double lookDist = Hydrogen4Math.clamp(maxAbsSpeed * 48.0, 280.0, 760.0);
+		double lookDist = Hydrogen4Math.clamp(maxAbsSpeed * 52.0, 320.0, 840.0);
 
 		double shallowestFloor = terrain.elevationAt(pos.x(), pos.y());
-		// Sample hull length (-40m aft to +40m bow)
+		// Sample full submarine hull box (+/- 40m fore/aft, +/- 12m beam) against underwater spires
 		double sinC = Math.sin(currentHeading);
 		double cosC = Math.cos(currentHeading);
-		shallowestFloor = Math.max(shallowestFloor, terrain.elevationAt(pos.x() + sinC * 38.0, pos.y() + cosC * 38.0));
-		shallowestFloor = Math.max(shallowestFloor, terrain.elevationAt(pos.x() - sinC * 38.0, pos.y() - cosC * 38.0));
+		double beamX = Math.cos(currentHeading) * 14.0;
+		double beamY = -Math.sin(currentHeading) * 14.0;
+		shallowestFloor = Math.max(shallowestFloor, terrain.elevationAt(pos.x() + sinC * 40.0, pos.y() + cosC * 40.0));
+		shallowestFloor = Math.max(shallowestFloor, terrain.elevationAt(pos.x() - sinC * 40.0, pos.y() - cosC * 40.0));
+		shallowestFloor = Math.max(shallowestFloor, terrain.elevationAt(pos.x() + beamX, pos.y() + beamY));
+		shallowestFloor = Math.max(shallowestFloor, terrain.elevationAt(pos.x() - beamX, pos.y() - beamY));
 
-		// Current heading scans turning inertia distance across full 3-ray +/- 26m hull corridor
-		double turnLagDist = Hydrogen4Math.clamp(maxAbsSpeed * 18.0, 170.0, 320.0);
-		shallowestFloor = Math.max(shallowestFloor, worstFloorCorridor(pos.x(), pos.y(), currentHeading, 35.0, turnLagDist, 25.0, 26.0));
+		// Current heading scans turning inertia distance across full 3-ray +/- 34m hull corridor
+		double turnLagDist = Hydrogen4Math.clamp(maxAbsSpeed * (damaged ? 28.0 : 21.0), 210.0, 440.0);
 		shallowestFloor = Math.max(shallowestFloor,
-				worstFloorCorridor(pos.x(), pos.y(), desiredHeading, 35.0, lookDist * 0.85, 28.0, 26.0));
+				worstFloorCorridor(pos.x(), pos.y(), currentHeading, 16.0, turnLagDist, 14.0, 34.0));
+		shallowestFloor = Math.max(shallowestFloor,
+				worstFloorCorridor(pos.x(), pos.y(), desiredHeading, 16.0, lookDist * 0.85, 16.0, 34.0));
 
-		double safeCeiling = shallowestFloor + clearance;
+		double safeCeiling = shallowestFloor + clearance + (sinkRate > 0.5 ? bowPitchDrop * 0.5 : 0.0);
 		return clampSubDepth(Math.max(desiredDepth, safeCeiling), allowOverPressure);
 	}
 
@@ -423,14 +486,18 @@ final class NavigationEngine {
 		double sternPlanes = Hydrogen4Math.clamp((targetPitch - pitchLead) / Math.toRadians(11.0),
 				-MAX_NO_STALL_DEFLECTION, MAX_NO_STALL_DEFLECTION);
 
-		// Keep ballast quiet (0.5 neutral) unless emergency depth change, surface overshoot guard, or slow hover
+		// Keep ballast quiet (0.5 neutral) unless emergency climb/dive, surface overshoot guard, or slow hover
 		double ballast = 0.5;
-		if (z > -28.0 && (vz > 0.4 || rawDepthErr < -2.0)) {
-			ballast = 0.25;
-		} else if (urgentDepth && Math.abs(rawDepthErr) > 16.0) {
-			ballast = (rawDepthErr > 0.0 && vz < 3.6) ? 0.92 : (rawDepthErr < 0.0 ? 0.10 : 0.5);
+		if (z > -42.0 && (vz > 0.0 || rawDepthErr < -1.0)) {
+			ballast = z > -24.0 ? 0.14 : 0.26;
+		} else if (urgentDepth && Math.abs(rawDepthErr) > 14.0) {
+			if (rawDepthErr > 0.0 && vz < 3.6 && z < -42.0) {
+				ballast = 0.90;
+			} else if (rawDepthErr < 0.0) {
+				ballast = 0.12;
+			}
 		} else if (absSpeed < 2.2 && Math.abs(rawDepthErr) > 20.0) {
-			ballast = Hydrogen4Math.clamp(0.5 + rawDepthErr / 140.0, 0.20, 0.80);
+			ballast = Hydrogen4Math.clamp(0.5 + rawDepthErr / 140.0, 0.25, 0.72);
 		}
 
 		output.setRudder(rudder);

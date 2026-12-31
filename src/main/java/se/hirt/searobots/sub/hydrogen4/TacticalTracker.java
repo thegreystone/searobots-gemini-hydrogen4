@@ -50,6 +50,7 @@ final class TacticalTracker {
 	private double lastBearing = Double.NaN;
 	private double lastSignalExcess = Double.NaN;
 	private long lastEnemyPingTick = -100_000L;
+	private long lastSubContactTick = -100_000L;
 	private long lastActiveFixTick = -100_000L;
 	private double prevActiveFixX = Double.NaN;
 	private double prevActiveFixY = Double.NaN;
@@ -109,31 +110,40 @@ final class TacticalTracker {
 				AcousticModel.estimateOwnSourceLevelDb(input.self().surgeSpeed(), pos.z(), true,
 						input.self().surgeSpeed() / maxSubSpeed, input.self().hp(), 1000));
 
-		// Prune old outbound torpedo records after max fuel life (~310s)
-		ownLaunches.removeIf(r -> tick - r.tick() > 15_500L);
+		// Prune own outbound torpedo records once beyond their active/search life
+		ownLaunches.removeIf(r -> tick - r.tick() > expectedMaxActiveTicks(r));
 
 		// 1. Process explosion events first (exact ground truth positions on detonations)
 		for (ExplosionEvent ev : input.explosionEvents()) {
 			double ex = pos.x() + Math.sin(ev.bearing()) * ev.rangeMetres();
 			double ey = pos.y() + Math.cos(ev.bearing()) * ev.rangeMetres();
-			if (ev.ownTorpedo() && ev.submarineHit()) {
-				estimatedEnemyHp = Math.max(0, estimatedEnemyHp - 500);
-				sonarTrack.observePosition(new Vec2(ex, ey), new SonarTrack.Ellipse(45.0, 45.0, 0.0), estHeading,
-						estSpeed, 0.90);
-				lastActiveFixTick = tick;
+			if (ev.ownTorpedo()) {
+				pruneMatchingOwnLaunch(ex, ey, tick);
+				if (ev.submarineHit()) {
+					estimatedEnemyHp = Math.max(0, estimatedEnemyHp - 500);
+					sonarTrack.observePosition(new Vec2(ex, ey), new SonarTrack.Ellipse(45.0, 45.0, 0.0), estHeading,
+							estSpeed, 0.90);
+					lastActiveFixTick = tick;
+					lastSubContactTick = tick;
+				}
 			}
 		}
 
 		// 2. Select best enemy submarine contact (prefer active, then strong SUBMARINE/SURFACE_SHIP,
 		//    then tentative UNKNOWN if it doesn't look like a torpedo)
 		SonarContact bestSub = pickSubContact(input, pos, tick);
+		SonarContact feedToTrack = null;
 		if (bestSub != null) {
 			consecutiveContactTicks++;
+			lastSubContactTick = tick;
+			double prevSe = lastSignalExcess;
 			lastBearing = bestSub.bearing();
 			lastSignalExcess = bestSub.signalExcess();
 
-			// Detect opponent active ping (passive SE spikes very high with tight bearing accuracy)
-			if (!bestSub.isActive() && bestSub.signalExcess() > 55.0 && bestSub.bearingUncertainty() < 0.015) {
+			// Detect opponent 220 dB active ping (very high SE even at long range or sudden SE spike)
+			if (!bestSub.isActive() && (bestSub.signalExcess() >= 52.0
+					|| (bestSub.bearingUncertainty() < 0.035 && bestSub.signalExcess() >= 34.0)
+					|| (Double.isFinite(prevSe) && bestSub.signalExcess() - prevSe > 18.0))) {
 				lastEnemyPingTick = tick;
 			}
 
@@ -158,17 +168,28 @@ final class TacticalTracker {
 				prevActiveFixZ = estZ;
 				prevActiveFixTick = tick;
 				lastActiveFixTick = tick;
-			} else if (tick % 25 == 0) {
-				bearingHistory.add(new BearingSample(tick, pos.x(), pos.y(), bestSub.bearing(), bestSub.signalExcess()));
-				if (bearingHistory.size() > 120) {
-					bearingHistory.removeFirst();
+				feedToTrack = bestSub;
+			} else {
+				// Feed passive contacts once active hold window (>4s) passes so TMA continuously tracks bearing/range
+				SonarTrack.Estimate curEst = sonarTrack.estimate().orElse(null);
+				boolean activeJustHappened = curEst != null && (tick - lastActiveFixTick) <= 200L;
+				if (!activeJustHappened || bestSub.range() > 0.0 || bestSub.solutionQuality() >= 0.45) {
+					feedToTrack = bestSub;
+				}
+				if (tick % 25 == 0) {
+					bearingHistory.add(new BearingSample(tick, pos.x(), pos.y(), bestSub.bearing(),
+							bestSub.signalExcess()));
+					if (bearingHistory.size() > 120) {
+						bearingHistory.removeFirst();
+					}
 				}
 			}
 		} else {
 			consecutiveContactTicks = 0;
 		}
 
-		SonarTrack.Estimate est = sonarTrack.update(pos, bestSub, dt).orElse(null);
+		SonarTrack.Estimate est = sonarTrack.update(pos, feedToTrack, dt).orElse(null);
+		double contactAgeSec = lastSubContactTick >= 0 ? (tick - lastSubContactTick) * dt : Double.POSITIVE_INFINITY;
 		if (est != null && est.secondsSinceContact() > CONTACT_EXPIRE_S) {
 			sonarTrack.reset();
 			est = null;
@@ -178,7 +199,7 @@ final class TacticalTracker {
 			hasTrack = true;
 			estX = est.x();
 			estY = est.y();
-			secondsSinceContact = est.secondsSinceContact();
+			secondsSinceContact = Math.min(est.secondsSinceContact(), contactAgeSec);
 			secondsSinceActiveFix = (tick - lastActiveFixTick) * dt;
 			solutionQuality = est.solutionQuality();
 			uncertaintyRadius = est.uncertainty().uncertaintyRadius();
@@ -196,32 +217,63 @@ final class TacticalTracker {
 				estHeading = Double.NaN;
 			}
 
-			// Clip impossible ranges beyond battle area or opaque landmass walls along the bearing
-			double bearingFromOwn = Hydrogen4Math.bearing(pos.x(), pos.y(), estX, estY);
-			double rawHorizDist = Hydrogen4Math.dist2D(pos.x(), pos.y(), estX, estY);
-			double maxPossible = AcousticModel.maxUnoccludedRange(terrain, battleArea, pos.x(), pos.y(), pos.z(),
-					bearingFromOwn, 14_000.0);
-			if (secondsSinceActiveFix > 5.0 && maxPossible >= 500.0 && rawHorizDist > maxPossible + 150.0) {
-				double clampedDist = Math.max(480.0, maxPossible * 0.90);
-				estX = pos.x() + Math.sin(bearingFromOwn) * clampedDist;
-				estY = pos.y() + Math.cos(bearingFromOwn) * clampedDist;
+			// Project estimate onto fresh passive bearing without corrupting range or quality
+			if (bestSub != null && !bestSub.isActive() && feedToTrack == null && bestSub.bearingUncertainty() < 0.05) {
+				double curDist = Hydrogen4Math.dist2D(pos.x(), pos.y(), estX, estY);
+				if (curDist >= 100.0) {
+					double projX = pos.x() + Math.sin(bestSub.bearing()) * curDist;
+					double projY = pos.y() + Math.cos(bestSub.bearing()) * curDist;
+					double blend = bestSub.bearingUncertainty() < 0.02 ? 0.55 : 0.25;
+					estX = estX * (1.0 - blend) + projX * blend;
+					estY = estY * (1.0 - blend) + projY * blend;
+				}
+			}
+
+			// Only clamp absurd range blow-ups outside the arena (never override active fixes behind submerged ridges)
+			if (secondsSinceActiveFix > 25.0 && !battleArea.contains(estX, estY)) {
+				double bearingFromOwn = Hydrogen4Math.bearing(pos.x(), pos.y(), estX, estY);
+				double safeDist = Math.min(Hydrogen4Math.dist2D(pos.x(), pos.y(), estX, estY),
+						battleArea.extent() * 1.45);
+				estX = pos.x() + Math.sin(bearingFromOwn) * safeDist;
+				estY = pos.y() + Math.cos(bearingFromOwn) * safeDist;
 			}
 		} else {
 			hasTrack = false;
-			secondsSinceContact = Double.POSITIVE_INFINITY;
+			secondsSinceContact = contactAgeSec;
 			secondsSinceActiveFix = (tick - lastActiveFixTick) * dt;
 			solutionQuality = 0.0;
 			uncertaintyRadius = 5000.0;
-			if ((tick - lastEnemyPingTick) > 2500L && bestSub == null) {
-				// Expire stale bearing-only cue after 50s without detection
-				if ((tick - Math.max(lastEnemyPingTick, 0)) > 2500L) {
-					lastBearing = Double.NaN;
-				}
+			long lastAnySubTick = Math.max(lastEnemyPingTick, lastSubContactTick);
+			if (bestSub == null && (tick - lastAnySubTick) > 2500L) {
+				lastBearing = Double.NaN;
 			}
 		}
 
 		// 3. Process incoming torpedo threats
 		updateTorpedoThreat(input, pos, tick, dt, ownNoiseFloor);
+	}
+
+	private void pruneMatchingOwnLaunch(double ex, double ey, long tick) {
+		OwnLaunchRecord best = null;
+		double bestErr = Double.MAX_VALUE;
+		for (OwnLaunchRecord rec : ownLaunches) {
+			long age = tick - rec.tick();
+			if (age < 200L) {
+				continue;
+			}
+			OutboundPrediction pred = predictOutbound(rec, age);
+			double err = Hydrogen4Math.dist2D(ex, ey, pred.x(), pred.y());
+			double maxGate = 1400.0 + pred.searchExpand();
+			if (err < maxGate && err < bestErr) {
+				bestErr = err;
+				best = rec;
+			}
+		}
+		if (best != null) {
+			ownLaunches.remove(best);
+		} else if (ownLaunches.size() == 1 && (tick - ownLaunches.getFirst().tick()) > 3000L) {
+			ownLaunches.removeFirst();
+		}
 	}
 
 	private SonarContact pickSubContact(SubmarineInput input, Vec3 pos, long tick) {
@@ -346,8 +398,8 @@ final class TacticalTracker {
 				consecutiveClearDefPings++;
 				lastCountedDefPingTick = lastDefensivePingTick;
 			}
-			boolean verifiedClearByPings = consecutiveClearDefPings >= 2;
-			if ((verifiedClearByPings && tick - lastThreatTick > 3000L) || tick - lastThreatTick > 5000L) {
+			boolean verifiedClearByPings = consecutiveClearDefPings >= 3;
+			if ((verifiedClearByPings && tick - lastThreatTick > 3600L) || tick - lastThreatTick > 5200L) {
 				torpedoThreatActive = false;
 				consecutiveClearDefPings = 0;
 				lastCountedDefPingTick = -100_000L;
@@ -383,22 +435,27 @@ final class TacticalTracker {
 		return new OutboundPrediction(predX, predY, runSec, searchExpand);
 	}
 
+	private static long expectedMaxActiveTicks(OwnLaunchRecord rec) {
+		double launchDist = Hydrogen4Math.dist2D(rec.x(), rec.y(), rec.targetX(), rec.targetY());
+		return Math.min(11_500L, (long) ((launchDist / 20.5 + 52.0) * 50.0));
+	}
+
 	private boolean matchesOutboundActiveTorp(Vec3 ownPos, double bearing, double range, long tick) {
 		double tx = ownPos.x() + Math.sin(bearing) * range;
 		double ty = ownPos.y() + Math.cos(bearing) * range;
 		for (OwnLaunchRecord rec : ownLaunches) {
 			long age = tick - rec.tick();
-			if (age < 0 || age > 15_500L) {
+			if (age < 0 || age > expectedMaxActiveTicks(rec)) {
 				continue;
 			}
-			if (age < 750L && range < 550.0
+			if (age < 750L && range < 580.0
 					&& Math.abs(Hydrogen4Math.angleDiff(rec.heading(), bearing)) < Math.toRadians(68.0)) {
 				return true;
 			}
 			OutboundPrediction pred = predictOutbound(rec, age);
 			double err = Hydrogen4Math.dist2D(tx, ty, pred.x(), pred.y());
-			double gate = 380.0 + Math.min(1200.0, pred.runSec() * 9.5) + pred.searchExpand();
-			double minRange = age <= 6000L ? 280.0 : 650.0;
+			double gate = 420.0 + Math.min(1300.0, pred.runSec() * 10.5) + pred.searchExpand();
+			double minRange = age <= 5000L ? 220.0 : 420.0;
 			if (err < gate && (age < 900L || range > minRange)) {
 				return true;
 			}
@@ -409,11 +466,11 @@ final class TacticalTracker {
 	private boolean matchesOutboundLaunch(Vec3 ownPos, double contactBearing, long tick, double se) {
 		for (OwnLaunchRecord rec : ownLaunches) {
 			long age = tick - rec.tick();
-			if (age < 0 || age > 15_500L) { // track outbound/search shot up to max fuel life (~310s)
+			if (age < 0 || age > expectedMaxActiveTicks(rec)) {
 				continue;
 			}
-			if (age > 6000L && se >= 45.0) {
-				continue; // never ignore close loud torpedoes past primary transit window
+			if (age > 6500L && se >= 58.0) {
+				continue; // never ignore very loud close/pinging torpedoes late in flight
 			}
 			// First 6.5s (age < 325): torpedo is ejecting/clearing tube directly ahead within near-field parallax
 			if (age < 325L) {
@@ -440,7 +497,7 @@ final class TacticalTracker {
 			double diff = Math.abs(Hydrogen4Math.angleDiff(expectedBrg, contactBearing));
 			double searchAng = Math.atan2(pred.searchExpand(), Math.max(distOwnToTorp, 600.0));
 			double tol = Math.toRadians(42.0 + Math.min(34.0, pred.runSec() * 0.60)) + searchAng;
-			double minSelfDist = age <= 6000L ? 300.0 : 750.0;
+			double minSelfDist = age <= 5500L ? 240.0 : 520.0;
 			if (diff < tol && (distOwnToTorp > minSelfDist || age < 950L)) {
 				return true;
 			}
@@ -561,14 +618,45 @@ final class TacticalTracker {
 		return sonarTrack.estimate().orElse(null);
 	}
 
-	boolean hasConfirmedCloseThreat(long tick) {
-		if (Double.isFinite(threatActiveRange) && (tick - lastThreatActiveTick) <= 320L) {
-			double closing = Double.isFinite(threatActiveRangeRate) ? Math.max(7.0, -threatActiveRangeRate) : 11.5;
-			double est = Math.max(25.0, threatActiveRange - closing * ((tick - lastThreatActiveTick) / 50.0));
-			return est <= 135.0;
+	boolean hasUnresolvedMidflightSalvo(long tick, double currentDist, double estEnemySpeed) {
+		if (currentDist < 1350.0 && Double.isFinite(estEnemySpeed) && estEnemySpeed < 12.5) {
+			// Inside knife-fight range allow up to 3 active torpedoes when chasing non-sprinting target
+			int active = 0;
+			for (OwnLaunchRecord rec : ownLaunches) {
+				long age = tick - rec.tick();
+				if (age >= 0 && age <= 2200L) {
+					active++;
+				}
+			}
+			return active >= 3;
 		}
-		return Double.isFinite(unpingedThreatSe) && (tick - lastUnpingedThreatTick) <= 80L
-				&& unpingedThreatSe > 47.0 && threatSeSlope > 0.50;
+		int inflight = 0;
+		for (OwnLaunchRecord rec : ownLaunches) {
+			long age = tick - rec.tick();
+			if (age < 0) {
+				continue;
+			}
+			double launchDist = Hydrogen4Math.dist2D(rec.x(), rec.y(), rec.targetX(), rec.targetY());
+			long minFlightTicks = (long) (Hydrogen4Math.clamp(launchDist / 25.0 + 5.0, 18.0, 36.0) * 50.0);
+			if (age <= minFlightTicks) {
+				inflight++;
+			}
+		}
+		return inflight >= 2;
+	}
+
+	boolean hasConfirmedCloseThreat(long tick, double closeThresholdM) {
+		if (Double.isFinite(threatActiveRange) && (tick - lastThreatActiveTick) <= 360L) {
+			double closing = Double.isFinite(threatActiveRangeRate) ? Math.max(6.8, -threatActiveRangeRate) : 11.5;
+			double est = Math.max(20.0, threatActiveRange - closing * ((tick - lastThreatActiveTick) / 50.0));
+			return est <= closeThresholdM;
+		}
+		return Double.isFinite(unpingedThreatSe) && (tick - lastUnpingedThreatTick) <= 85L
+				&& unpingedThreatSe > 45.0 && threatSeSlope > 0.45;
+	}
+
+	boolean hasConfirmedCloseThreat(long tick) {
+		return hasConfirmedCloseThreat(tick, 160.0);
 	}
 
 	double threatDepth() {

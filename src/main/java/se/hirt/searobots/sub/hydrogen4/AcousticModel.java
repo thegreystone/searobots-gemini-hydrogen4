@@ -177,31 +177,33 @@ final class AcousticModel {
 		double localFloor, double enemyZ, boolean hideFromEnemy, List<ThermalLayer> layers,
 		double minClearance, double ratedDepth) {
 		double minSafe = Math.max(localFloor + minClearance, ratedDepth + 15.0);
-		// Avoid shallow depths (-45m.. -110m) where cavitation onset limits speed to ~5.6-7.0 m/s
-		// unless seafloor forces us shallow.
-		double ceiling = minSafe < -130.0 ? -125.0 : -45.0;
+		// Operate mid-deep (-115m..-195m) so speed is high (~8.5 m/s) without diving below -200m seabed ridges
+		double ceiling = minSafe < -175.0 ? -125.0 : (minSafe < -130.0 ? -105.0 : -45.0);
 		if (minSafe >= ceiling) {
 			return Hydrogen4Math.clamp(localFloor + minClearance, ratedDepth + 5.0, -28.0);
 		}
-		double bestDepth = Hydrogen4Math.clamp(-240.0, minSafe, ceiling);
+		double bestDepth = Hydrogen4Math.clamp(-185.0, minSafe, ceiling);
 		double bestScore = Double.NEGATIVE_INFINITY;
 
 		for (double z = ceiling; z >= minSafe; z -= 25.0) {
 			double score = 0.0;
-			// Deeper gives much higher non-cavitating transit speed (+0.02 m/s per m)
-			score += Math.min(-z, 260.0) * 0.065;
+			// Reward non-cavitating depth headroom up to ~200m without burying sonar rays under rolling -200m ridges
+			score += Math.min(-z, 210.0) * 0.068;
+			if (!hideFromEnemy && z < -205.0) {
+				score -= (-z - 205.0) * 0.12;
+			}
 			if (layers != null && !layers.isEmpty()) {
 				double refEnemyZ = Double.isFinite(enemyZ) ? enemyZ : -140.0;
 				double tl = thermoclineLossDb(z, refEnemyZ, layers);
-				score += hideFromEnemy ? tl * 1.8 : -tl * 1.5;
+				score += hideFromEnemy ? tl * 0.90 : -tl * 1.65;
 			}
 			// Prefer comfortable headroom above sea floor and well above rated depth
 			double floorMargin = z - localFloor;
-			if (floorMargin < 60.0) {
-				score -= (60.0 - floorMargin) * 0.15;
+			if (floorMargin < 65.0) {
+				score -= (65.0 - floorMargin) * 0.18;
 			}
 			if (z < ratedDepth + 35.0) {
-				score -= (ratedDepth + 35.0 - z) * 0.4;
+				score -= (ratedDepth + 35.0 - z) * 0.45;
 			}
 			if (score > bestScore) {
 				bestScore = score;
